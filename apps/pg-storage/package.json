@@ -14,6 +14,7 @@
   },
   "files": [
     "dist",
+    "migrations",
     "README.md"
   ],
   "engines": {

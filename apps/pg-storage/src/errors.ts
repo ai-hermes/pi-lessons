@@ -1,14 +1,10 @@
 export class PostgresStorageLocked extends Error {
   readonly schema: string;
-  readonly prefix: string;
 
-  constructor(schema: string, prefix: string) {
-    super(
-      `PostgresStorage writer lock is already held for schema "${schema}"${prefix ? ` (prefix "${prefix}")` : ""}`,
-    );
+  constructor(schema: string) {
+    super(`PostgresStorage writer lock is already held for schema "${schema}"`);
     this.name = "PostgresStorageLocked";
     this.schema = schema;
-    this.prefix = prefix;
   }
 }
 

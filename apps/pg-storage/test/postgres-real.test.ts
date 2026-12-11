@@ -191,7 +191,6 @@ if (DATABASE_URL) {
         expect(notifications).toHaveLength(1);
         expect(JSON.parse(notifications[0]!)).toMatchObject({
           schema,
-          prefix: "",
           seqFrom: 1,
           seqTo: 1,
           count: 1,

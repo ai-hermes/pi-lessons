@@ -9,8 +9,14 @@ export {
   PostgresStorageReadOnlyError,
 } from "./errors";
 export type { PgDriver, PgExecutor, PgQueryResult, PgWriterConnection } from "./executor";
-export { applyPgMigrations, createPgMigrations, type PgMigration } from "./migrations";
-export { createPgSchema, quoteIdent, type PgIndexKey, type PgSchema, type PgSchemaOptions, type PgTableKey } from "./schema";
+export {
+  applyPgMigrations,
+  DEFAULT_MIGRATIONS_DIR,
+  loadPgMigrations,
+  type ApplyPgMigrationsOptions,
+  type PgMigration,
+} from "./migrations";
+export { createPgSchema, quoteIdent, type PgSchema, type PgSchemaOptions, type PgTableKey } from "./schema";
 export { PostgresStorage, type PostgresStorageOptions } from "./storage";
 export { createNodePgDriver, fromPgPool, type NodePgDriverOptions };
 export { fromPGlite, type PGliteDriverOptions, type PGliteLike };

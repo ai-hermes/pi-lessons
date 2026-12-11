@@ -89,25 +89,18 @@ describe("PostgresStorage (PGlite specific behaviors)", () => {
     }
   });
 
-  it("isolates data across schemas and prefixes in the same database", async () => {
+  it("isolates data across schemas in the same database", async () => {
     const db = new PGlite();
     try {
       const sA = await openPGliteStorage(db, { schema: "tenant_a", ownsDb: false });
       const sB = await openPGliteStorage(db, { schema: "tenant_b", ownsDb: false });
-      const sPrefixed = await openPGliteStorage(db, {
-        schema: "tenant_a",
-        prefix: "alt_",
-        ownsDb: false,
-      });
 
       await commitWrites(sA, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], ctx);
       expect(await sA.conversation(ROOT_CONVERSATION_ID, ctx)).toBeDefined();
       expect(await sB.conversation(ROOT_CONVERSATION_ID, ctx)).toBeUndefined();
-      expect(await sPrefixed.conversation(ROOT_CONVERSATION_ID, ctx)).toBeUndefined();
 
       await sA.close(ctx);
       await sB.close(ctx);
-      await sPrefixed.close(ctx);
     } finally {
       await db.close();
     }
@@ -203,7 +196,6 @@ describe("PostgresStorage (PGlite specific behaviors)", () => {
       const parsed = JSON.parse(received[0]!);
       expect(parsed).toMatchObject({
         schema: "public",
-        prefix: "",
         seqFrom: 1,
         seqTo: 1,
         count: 1,

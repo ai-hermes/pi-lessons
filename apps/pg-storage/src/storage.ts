@@ -61,6 +61,16 @@ export interface PostgresStorageOptions extends PgSchemaOptions {
    */
   readonly lockTimeoutMs?: number;
   /**
+   * Whether to automatically apply SQL migrations from `migrationsDir` on `open()`.
+   * Defaults to `true`. Set to `false` when managing schema initialization externally.
+   */
+  readonly autoMigrate?: boolean;
+  /**
+   * Optional directory containing `<version>_<name>.sql` migration files.
+   * Defaults to the package's `migrations/` directory.
+   */
+  readonly migrationsDir?: string;
+  /**
    * Optional PostgreSQL `NOTIFY` channel to broadcast `{ seqFrom, seqTo, count }` after each non-empty commit.
    */
   readonly notify?: { readonly channel: string };
@@ -113,7 +123,7 @@ async function acquireAdvisoryLock(
     );
     if (res.rows[0]?.locked === true) return;
     if (Date.now() >= deadline) {
-      throw new PostgresStorageLocked(schema.schemaName, schema.prefix);
+      throw new PostgresStorageLocked(schema.schemaName);
     }
     await sleep(Math.min(50, Math.max(1, deadline - Date.now())));
   }
@@ -172,7 +182,9 @@ export class PostgresStorage implements Storage {
         writer = await driver.acquireWriter();
         await acquireAdvisoryLock(writer, schema, lockTimeoutMs);
         lockHeld = true;
-        await applyPgMigrations(writer, schema);
+        if (options.autoMigrate ?? true) {
+          await applyPgMigrations(writer, schema, { migrationsDir: options.migrationsDir });
+        }
       }
 
       const queryExecutor: PgExecutor = writer ?? driver.reader;
@@ -275,7 +287,6 @@ export class PostgresStorage implements Storage {
           if (this.#notifyChannel !== undefined) {
             const payload = JSON.stringify({
               schema: this.#schema.schemaName,
-              prefix: this.#schema.prefix,
               seqFrom: seqs[0],
               seqTo: seqs[seqs.length - 1],
               count: seqs.length,
