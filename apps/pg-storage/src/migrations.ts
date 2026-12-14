@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { PgWriterConnection } from "./executor";
+import type { PgDriver } from "./executor";
 import type { PgSchema } from "./schema";
 
 export interface PgMigration {
@@ -64,37 +64,70 @@ export function loadPgMigrations(dir: string = DEFAULT_MIGRATIONS_DIR): readonly
   return migrations;
 }
 
+const inFlightMigrations = new WeakMap<Set<string>, Map<string, Promise<void>>>();
+
 export async function applyPgMigrations(
-  writer: PgWriterConnection,
+  driver: PgDriver,
   schema: PgSchema,
   options: ApplyPgMigrationsOptions = {},
 ): Promise<void> {
-  const migrations = loadPgMigrations(options.migrationsDir);
-  const [lockK1, lockK2] = schema.migrationLockKey;
+  const cacheKey = `${schema.schemaName}\0${options.migrationsDir ?? ""}`;
+  if (driver.migratedSchemas?.has(cacheKey)) {
+    return;
+  }
 
-  await writer.transaction(async (tx) => {
-    await tx.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [lockK1, lockK2]);
-    if (schema.schemaName !== "public") {
-      await tx.query(`CREATE SCHEMA IF NOT EXISTS ${schema.quotedSchema}`);
+  let inFlightMap: Map<string, Promise<void>> | undefined;
+  if (driver.migratedSchemas !== undefined) {
+    inFlightMap = inFlightMigrations.get(driver.migratedSchemas);
+    if (inFlightMap === undefined) {
+      inFlightMap = new Map();
+      inFlightMigrations.set(driver.migratedSchemas, inFlightMap);
     }
-    await tx.query(`SET LOCAL search_path TO ${schema.quotedSchema}`);
+    const existingPromise = inFlightMap.get(cacheKey);
+    if (existingPromise !== undefined) {
+      return existingPromise;
+    }
+  }
 
-    await tx.query(`CREATE TABLE IF NOT EXISTS durable_schema (
-      version INTEGER PRIMARY KEY,
-      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )`);
+  const run = async (): Promise<void> => {
+    const migrations = loadPgMigrations(options.migrationsDir);
+    const [lockK1, lockK2] = schema.migrationLockKey;
 
-    const existing = await tx.query<{ version: number }>(
-      `SELECT version FROM durable_schema ORDER BY version`,
-    );
-    const applied = new Set(existing.rows.map((r) => Number(r.version)));
-
-    for (const migration of migrations) {
-      if (applied.has(migration.version)) continue;
-      for (const stmt of migration.statements) {
-        await tx.query(stmt);
+    await driver.writeTransaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [lockK1, lockK2]);
+      if (schema.schemaName !== "public") {
+        await tx.query(`CREATE SCHEMA IF NOT EXISTS ${schema.quotedSchema}`);
       }
-      await tx.query(`INSERT INTO durable_schema (version) VALUES ($1)`, [migration.version]);
-    }
+      await tx.query(`SET LOCAL search_path TO ${schema.quotedSchema}`);
+
+      await tx.query(`CREATE TABLE IF NOT EXISTS durable_schema (
+        version INTEGER PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+
+      const existing = await tx.query<{ version: number }>(
+        `SELECT version FROM durable_schema ORDER BY version`,
+      );
+      const applied = new Set(existing.rows.map((r) => Number(r.version)));
+
+      for (const migration of migrations) {
+        if (applied.has(migration.version)) continue;
+        for (const stmt of migration.statements) {
+          await tx.query(stmt);
+        }
+        await tx.query(
+          `INSERT INTO durable_schema (version) VALUES ($1) ON CONFLICT (version) DO NOTHING`,
+          [migration.version],
+        );
+      }
+    });
+
+    driver.migratedSchemas?.add(cacheKey);
+  };
+
+  const promise = run().finally(() => {
+    inFlightMap?.delete(cacheKey);
   });
+  inFlightMap?.set(cacheKey, promise);
+  return promise;
 }

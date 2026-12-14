@@ -1,5 +1,7 @@
 import type { DocumentAddress, DocumentRecord } from "@earendil-works/pi-durable";
 
+const EXHAUSTED_NEXT_ID = Number.MAX_SAFE_INTEGER + 1;
+
 /** Converts a PostgreSQL BIGINT / INTEGER result (string, number, or bigint) to a safe JS number. */
 export function toSafeInt(value: unknown, label = "integer"): number {
   const n = typeof value === "bigint" ? Number(value) : Number(value);
@@ -7,6 +9,15 @@ export function toSafeInt(value: unknown, label = "integer"): number {
     throw new Error(`PostgreSQL ${label} value is not a safe JS integer: ${String(value)}`);
   }
   return n;
+}
+
+/** Converts `durable_metadata.next_id` (which may reach `MAX_SAFE_INTEGER + 1` once exhausted) to a JS number. */
+export function toNextIdCounter(value: unknown, label = "next_id"): number {
+  const n = typeof value === "bigint" ? Number(value) : Number(value);
+  if (Number.isSafeInteger(n) || n === EXHAUSTED_NEXT_ID) {
+    return n;
+  }
+  throw new Error(`PostgreSQL ${label} value is out of range: ${String(value)}`);
 }
 
 /** Decodes a JSONB column value (pg/PGlite return parsed objects, but handle strings defensively). */

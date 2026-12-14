@@ -1,134 +1,68 @@
-# `@pi-durable/pg-storage`
+# `pi-durable-pg`
 
-PostgreSQL `Storage` backend for [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) (`1.8.0`).
+面向**多副本水平扩容 Web Server** 设计的 PostgreSQL `Storage` 后端，适配 [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) (`1.8.0`)。
 
-Implements the full upstream `Storage` contract and passes the official `@earendil-works/pi-durable/testing` conformance suite on both **PGlite** (in-process WASM PostgreSQL) and **real PostgreSQL 17**.
+完整实现上游 `Storage` 契约，通过 `@earendil-works/pi-durable/testing` 官方全部 32 项一致性测试，并在 **PGlite**（内存 WASM PostgreSQL）和 **真实 PostgreSQL 17** 上验证多会话并行与租约防脑裂接管。
 
-## Features
+## 核心特性
 
-- **Drop-in `Storage` backend** for `Harness.open(storage, ...)`
-- **9-table PostgreSQL schema** (`durable_schema`, `durable_metadata`, `record_ids`, `conversations`, `entries`, `tasks`, `submissions`, `documents`, `document_revisions`) with native `JSONB` and `BIGINT`
-- **Single-writer fencing** via a PostgreSQL session advisory lock (`pg_try_advisory_lock`) held on a dedicated writer connection; if the connection dies, commits reject cleanly instead of writing unlocked
-- **Optional `readOnly` mode** for viewers sharing the same database without acquiring the writer lock
-- **Bulk atomic commits**: upfront state read (`ANY($1::bigint[])`) + in-memory batch validation + bulk `jsonb_to_recordset` upserts in a single PG transaction
-- **Consistent document reads**: `document(id, at)` materializes base + Chord deltas inside a `REPEATABLE READ READ ONLY` snapshot
-- **Multi-tenant isolation**: configurable `schema`
-- **Optional `LISTEN`/`NOTIFY`**: pass `notify: { channel }` to broadcast commit sequence ranges to external subscribers
+- **任意水平扩容的多会话共享单套表**：所有业务表均以 `(harness_id, ...)` 为联合主键与索引前导列，成千上万个独立会话（各自拥有独立的 `ROOT_CONVERSATION_ID = 1` 与 ID 水位）共享同一个 PostgreSQL schema，可在多个无状态 Web Server 副本上 **100% 并行执行、零锁竞争**。
+- **零空闲连接占用的会话级租约锁（`durable_leases` + `fencing_token`）**：
+  - 锁粒度下沉到单个 `harness_id`（即单个会话/任务空间），不再使用绑定长连接的整库 session advisory lock。
+  - 基于 PostgreSQL 服务端时钟（`CLOCK_TIMESTAMP()`）计算租约过期时间，杜绝多副本时钟漂移；副本宕机后租约过期即可被其他副本自动接管并断点续跑。
+  - 每次 `commit()` 事务首条语句原子校验单调递增的 `fencing_token` 并续期，彻底拦截僵尸副本恢复后的脑裂写入（`PostgresStorageLeaseLostError`）。
+  - 等待大模型流式输出或任务休眠期间**不占用任何 PostgreSQL 连接**，天然兼容 PgBouncer / 云数据库事务级连接池。
+- **批量原子提交**：预先批量读取状态（`ANY($2::bigint[])`）+ 内存校验 + 单事务 `jsonb_to_recordset` 批量写入，写入 1,000 条记录仅需常数条（6 条）SQL。
+- **一致性快照读**：`document(id, at)` 在 `REPEATABLE READ READ ONLY` 快照事务内还原 `base` 快照与 Chord `delta` 增量；支持 `openReadOnly` 只读视图与跨连接 `LISTEN`/`NOTIFY`。
 
-## Quick Start
+## 多副本 Web Server 快速开始
+
+在每个 Web Server 副本启动时创建一个共享的 `PostgresStoragePool`（底层共享同一个 `pg.Pool`），按请求的会话 ID（`harnessId`）打开对应的 `Harness`；单个会话 `close()` 时仅释放该会话在 `durable_leases` 中的租约行，不会关闭共享连接池：
 
 ```ts
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
-import { openPostgresStorage } from "@pi-durable/pg-storage";
+import { createPostgresStoragePool } from "pi-durable-pg";
 
-const storage = await openPostgresStorage(process.env.DATABASE_URL!, {
+// 1. 副本启动时初始化一次共享存储池（每个 Pod 一个 pg.Pool）
+const storagePool = await createPostgresStoragePool(process.env.DATABASE_URL!, {
   schema: "public",
-  lockTimeoutMs: 5_000,
+  ownerId: process.env.POD_NAME ?? "web-pod-1",
+  leaseDurationMs: 30_000,
   notify: { channel: "pi_durable_commits" },
 });
 
-const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+// 2. 处理某个用户会话请求（不同 sessionId 在任意副本上完全并行；同一 sessionId 自动租约互斥）
+export async function runSessionTurn(sessionId: string, prompt: string) {
+  const storage = await storagePool.open(sessionId, { lockTimeoutMs: 5_000 });
+  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    const root = await harness.root(BACKGROUND_CONTEXT, {
+      agent: { model: { provider: "openai", modelId: "gpt-5" } },
+    });
+    const sub = await root.submit({ type: "input", content: prompt }, BACKGROUND_CONTEXT);
+    return await sub.wait(BACKGROUND_CONTEXT);
+  } finally {
+    // 仅释放该 sessionId 的租约，共享 pg.Pool 保持活跃
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
+
+// 3. 任意副本无锁只读查询会话历史（即使该会话正在另一副本运行）
+export async function getSessionReader(sessionId: string) {
+  return storagePool.openReadOnly(sessionId);
+}
 ```
 
-You can also pass an existing `pg.Pool` via `fromPgPool(pool, { ownsPool: false })` or an in-process `PGlite` via `openPGliteStorage(db)`.
+单实例脚本或内存测试也可直接使用 `openPostgresStorage(url, { harnessId })` 或 `openPGliteStorage(db, { harnessId })`（不传 `harnessId` 时默认为 `"default"`）。
 
 ## Schema & ER Diagram
 
-初始化 SQL 位于 [`migrations/001_init.sql`](./migrations/001_init.sql)。默认在 `open()` 时自动执行迁移；如需在部署阶段通过 `psql` 或外部迁移工具统一初始化，可传入 `{ autoMigrate: false }`。
+初始化 SQL 位于 [`migrations/001_init.sql`](./migrations/001_init.sql)。默认在首次 `open()` 时自动执行迁移（同一连接池内自动缓存去重）；如需在部署阶段通过 `psql` 或外部迁移工具统一初始化，可传入 `{ autoMigrate: false }`。
 
-> 表间不设物理外键约束，所有关联均为逻辑引用，以支持乱序批量原子提交。
+> 表间不设物理外键约束，所有关联均为同一 `harness_id` 分区内的逻辑引用，以支持乱序批量原子提交。
 
-```mermaid
-erDiagram
-    durable_schema {
-        integer version PK
-        timestamptz applied_at
-    }
-
-    durable_metadata {
-        smallint singleton PK "恒为 1（单行表）"
-        bigint next_id "全局 ID 水位，初始 2"
-        bigint next_seq "全局 commit_seq 水位"
-    }
-
-    record_ids {
-        bigint id PK "全局唯一 ID 命名空间"
-        text record_type "conversation|entry|task|submission|document"
-    }
-
-    conversations {
-        bigint id PK "根会话固定为 1"
-        bigint owner_conversation_id "父会话 ID（可空）"
-        bigint owner_task_id "父任务 ID（可空）"
-        jsonb record
-    }
-
-    entries {
-        bigint id PK
-        bigint conversation_id
-        bigint head "fork 祖先链指针（可空）"
-        bigint commit_seq
-        jsonb record
-    }
-
-    tasks {
-        bigint id PK
-        bigint conversation_id
-        text kind
-        text status "pending|running|waiting|sleeping|completing|terminal"
-        boolean abort_requested
-        boolean background
-        jsonb record
-    }
-
-    submissions {
-        bigint id PK
-        bigint conversation_id
-        text request_id "幂等键（可空）"
-        text status "queued|placed|done|unanswered"
-        jsonb record
-    }
-
-    documents {
-        bigint id PK
-        text kind
-        smallint family "0=单例 1=带key"
-        text key_value
-        text scope_kind "session|conversation|task"
-        bigint owner_id "session=0 或会话/任务ID"
-        bigint created_at "创建 commit_seq"
-        bigint retired_at "退役 commit_seq（可空）"
-        jsonb record
-    }
-
-    document_revisions {
-        bigint document_id PK
-        bigint seq PK "commit_seq"
-        text kind "base|delta"
-        integer version
-        jsonb content "快照或 Chord Op[]"
-    }
-
-    record_ids ||--o| conversations : "分配全局 id"
-    record_ids ||--o| entries : "分配全局 id"
-    record_ids ||--o| tasks : "分配全局 id"
-    record_ids ||--o| submissions : "分配全局 id"
-    record_ids ||--o| documents : "分配全局 id"
-
-    conversations ||--o{ conversations : "owner_conversation_id"
-    tasks ||--o{ conversations : "owner_task_id"
-
-    conversations ||--o{ entries : "conversation_id"
-    entries ||--o{ entries : "head (fork)"
-
-    conversations ||--o{ tasks : "conversation_id"
-    conversations ||--o{ submissions : "conversation_id"
-
-    conversations ||--o{ documents : "scope=conversation, owner_id"
-    tasks ||--o{ documents : "scope=task, owner_id"
-    documents ||--o{ document_revisions : "document_id"
-```
+![PostgreSQL Schema & ER Diagram](./docs/er-diagram.png)
 
 ## Development & Testing
 
@@ -137,16 +71,16 @@ pnpm install
 pnpm typecheck
 pnpm build
 
-# 1. Run official conformance suite + PG-specific + Harness E2E tests on PGlite
+# 1. 在 PGlite 上运行官方 32 项一致性套件 + 多副本租约/隔离测试 + 跨副本 Harness E2E 测试
 pnpm test
 
-# 2. Run official conformance suite + real PG concurrency/fencing/NOTIFY tests via Kiri/Docker
+# 2. 通过 Docker / Kiri 在真实 PostgreSQL 17 上运行一致性套件 + 多连接池并发租约/Fencing/NOTIFY 测试
 ~/.kiri/bin/docker compose up -d --wait
 DATABASE_URL=postgres://pi:pi@localhost:55432/pi_durable pnpm test:pg
 ~/.kiri/bin/docker compose down
 ```
 
-### Inspecting Tables in `psql`
+### 在 `psql` 中查看多会话数据与租约状态
 
 ```bash
 DATABASE_URL=postgres://pi:pi@localhost:55432/pi_durable pnpm demo
@@ -154,9 +88,8 @@ DATABASE_URL=postgres://pi:pi@localhost:55432/pi_durable pnpm demo
 ```
 
 ```sql
-SELECT id, record_type FROM record_ids ORDER BY id;
-SELECT id, conversation_id, commit_seq, record->>'kind' AS kind FROM entries ORDER BY id;
-SELECT id, kind, status, abort_requested FROM tasks ORDER BY id;
-SELECT d.id, d.kind, d.scope_kind, r.seq, r.kind AS rev_kind FROM documents d
-  JOIN document_revisions r ON r.document_id = d.id ORDER BY d.id, r.seq;
+SELECT harness_id, owner_id, fencing_token, expires_at FROM durable_leases;
+SELECT harness_id, next_id, next_seq FROM durable_metadata ORDER BY harness_id;
+SELECT harness_id, id, conversation_id, commit_seq, record->>'kind' AS kind FROM entries ORDER BY harness_id, id;
+SELECT harness_id, id, kind, status, abort_requested FROM tasks ORDER BY harness_id, id;
 ```

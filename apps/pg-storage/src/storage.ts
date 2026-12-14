@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { apply, type Op } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -38,31 +39,65 @@ import {
 } from "./commit";
 import {
   PostgresStorageClosedError,
+  PostgresStorageLeaseLostError,
   PostgresStorageLocked,
   PostgresStorageReadOnlyError,
 } from "./errors";
-import type { PgDriver, PgExecutor, PgWriterConnection } from "./executor";
+import type { PgDriver, PgExecutor } from "./executor";
 import { applyPgMigrations } from "./migrations";
-import { addressParts, decodeJsonb, isCurrentOnly, scopeColumns, toSafeInt } from "./rows";
+import {
+  addressParts,
+  decodeJsonb,
+  isCurrentOnly,
+  scopeColumns,
+  toNextIdCounter,
+  toSafeInt,
+} from "./rows";
 import { cursorId, page, scanStart, type ScanStart } from "./scan";
 import { createPgSchema, type PgSchema, type PgSchemaOptions } from "./schema";
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 
+export const DEFAULT_HARNESS_ID = "default";
+export const DEFAULT_LEASE_DURATION_MS = 30_000;
+
 export interface PostgresStorageOptions extends PgSchemaOptions {
   /**
-   * Open without acquiring the single-writer advisory lock or running migrations.
+   * Logical partition / session identifier within the shared PostgreSQL tables.
+   * Each distinct `harnessId` has its own isolated ID space (`ROOT_CONVERSATION_ID = 1`),
+   * commit sequence, and writer lease, enabling horizontal scaling across multiple server replicas.
+   * Defaults to `"default"`.
+   */
+  readonly harnessId?: string;
+  /**
+   * Optional diagnostic owner label recorded in `durable_leases.owner_id` (e.g. `"pod-1"`).
+   * A unique instance UUID is always appended so two instances in the same process remain mutually exclusive.
+   */
+  readonly ownerId?: string;
+  /**
+   * Open without acquiring a writer lease or running migrations.
    * All `commit()` calls reject with `PostgresStorageReadOnlyError`.
    */
   readonly readOnly?: boolean;
   /**
-   * Milliseconds to poll for the PostgreSQL writer advisory lock before throwing `PostgresStorageLocked`.
-   * Defaults to `0` (fail immediately if another writer holds the lock).
+   * Lease TTL in milliseconds before an unresponsive/crashed replica's lease can be taken over.
+   * Evaluated entirely using PostgreSQL's server clock (`CLOCK_TIMESTAMP()`).
+   * Defaults to `30_000` (30 seconds).
+   */
+  readonly leaseDurationMs?: number;
+  /**
+   * Background heartbeat interval in milliseconds for renewing the writer lease.
+   * Defaults to `Math.max(25, Math.floor(leaseDurationMs / 3))`. Pass `0` to disable background heartbeats.
+   */
+  readonly leaseRenewIntervalMs?: number;
+  /**
+   * Milliseconds to poll for the `harnessId` writer lease before throwing `PostgresStorageLocked`.
+   * Defaults to `0` (fail immediately if another active writer holds the lease).
    */
   readonly lockTimeoutMs?: number;
   /**
    * Whether to automatically apply SQL migrations from `migrationsDir` on `open()`.
-   * Defaults to `true`. Set to `false` when managing schema initialization externally.
+   * Defaults to `true` (cached per `PgDriver` instance). Set to `false` when managing DDL externally.
    */
   readonly autoMigrate?: boolean;
   /**
@@ -71,19 +106,26 @@ export interface PostgresStorageOptions extends PgSchemaOptions {
    */
   readonly migrationsDir?: string;
   /**
-   * Optional PostgreSQL `NOTIFY` channel to broadcast `{ seqFrom, seqTo, count }` after each non-empty commit.
+   * Optional PostgreSQL `NOTIFY` channel to broadcast `{ schema, harnessId, seqFrom, seqTo, count }` after each non-empty commit.
    */
   readonly notify?: { readonly channel: string };
 }
 
-function scanSql(start: ScanStart): {
+function scanSql(
+  start: ScanStart,
+  paramIndex: number,
+): {
   readonly clause: string;
   readonly param: number;
   readonly direction: "ASC" | "DESC";
 } {
   return start.order === "ascending"
-    ? { clause: "id > $1", param: start.after ?? -1, direction: "ASC" }
-    : { clause: "id < $1", param: start.after ?? Number.MAX_SAFE_INTEGER, direction: "DESC" };
+    ? { clause: `id > $${paramIndex}`, param: start.after ?? -1, direction: "ASC" }
+    : {
+        clause: `id < $${paramIndex}`,
+        param: start.after ?? Number.MAX_SAFE_INTEGER,
+        direction: "DESC",
+      };
 }
 
 function isAliveAt(record: DocumentRecord, at: DocumentPoint): boolean {
@@ -108,42 +150,63 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function acquireAdvisoryLock(
-  writer: PgWriterConnection,
+async function acquireHarnessLease(
+  executor: PgExecutor,
   schema: PgSchema,
+  harnessId: string,
+  ownerId: string,
+  leaseDurationMs: number,
   lockTimeoutMs: number,
-): Promise<void> {
-  const [k1, k2] = schema.lockKey;
+): Promise<number> {
   const deadline = Date.now() + Math.max(0, lockTimeoutMs);
 
   while (true) {
-    const res = await writer.query<{ locked: boolean }>(
-      "SELECT pg_try_advisory_lock($1::int, $2::int) AS locked",
-      [k1, k2],
+    const res = await executor.query<{ fencing_token: unknown }>(
+      `INSERT INTO ${schema.tables.durableLeases}
+         (harness_id, owner_id, fencing_token, expires_at, updated_at)
+       VALUES ($1, $2, 1, CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'), CLOCK_TIMESTAMP())
+       ON CONFLICT (harness_id) DO UPDATE SET
+         owner_id = EXCLUDED.owner_id,
+         fencing_token = ${schema.tables.durableLeases}.fencing_token + 1,
+         expires_at = EXCLUDED.expires_at,
+         updated_at = CLOCK_TIMESTAMP()
+       WHERE ${schema.tables.durableLeases}.expires_at <= CLOCK_TIMESTAMP()
+       RETURNING fencing_token`,
+      [harnessId, ownerId, leaseDurationMs],
     );
-    if (res.rows[0]?.locked === true) return;
+    const row = res.rows[0];
+    if (row !== undefined) {
+      return toSafeInt(row.fencing_token, "durable_leases.fencing_token");
+    }
     if (Date.now() >= deadline) {
-      throw new PostgresStorageLocked(schema.schemaName);
+      throw new PostgresStorageLocked(schema.schemaName, harnessId);
     }
     await sleep(Math.min(50, Math.max(1, deadline - Date.now())));
   }
 }
 
 /**
- * PostgreSQL implementation of `@earendil-works/pi-durable`'s `Storage` contract.
+ * Horizontally scalable PostgreSQL implementation of `@earendil-works/pi-durable`'s `Storage` contract.
  *
- * - Single-writer semantics enforced via a PostgreSQL session advisory lock on a dedicated connection.
- * - Multi-batch `commit()` runs in one PostgreSQL transaction with upfront batch validation and
- *   bulk `jsonb_to_recordset` writes.
+ * - Multiple sessions (`harnessId`) share one set of tables in a single PostgreSQL schema and can execute
+ *   in parallel across arbitrary stateless server replicas.
+ * - Single-writer fencing per `harnessId` uses `durable_leases` with server-side TTL expiry and a monotonic
+ *   `fencing_token` verified atomically inside every `commit()` transaction — holding zero idle connections.
  * - Document materialization runs inside a `REPEATABLE READ READ ONLY` snapshot.
  */
 export class PostgresStorage implements Storage {
   readonly #driver: PgDriver;
-  readonly #writer: PgWriterConnection | undefined;
   readonly #schema: PgSchema;
+  readonly #harnessId: string;
+  readonly #ownerId: string;
+  readonly #fencingToken: number | undefined;
+  readonly #leaseDurationMs: number;
   readonly #readOnly: boolean;
   readonly #notifyChannel: string | undefined;
 
+  #renewTimer: ReturnType<typeof setInterval> | undefined;
+  #renewInFlight = false;
+  #leaseLost = false;
   #nextId: number;
   #closed = false;
   #closing: Promise<void> | undefined;
@@ -152,76 +215,134 @@ export class PostgresStorage implements Storage {
 
   private constructor(
     driver: PgDriver,
-    writer: PgWriterConnection | undefined,
     schema: PgSchema,
+    harnessId: string,
+    ownerId: string,
+    fencingToken: number | undefined,
+    leaseDurationMs: number,
+    leaseRenewIntervalMs: number,
     nextId: number,
     readOnly: boolean,
     notifyChannel: string | undefined,
   ) {
     this.#driver = driver;
-    this.#writer = writer;
     this.#schema = schema;
+    this.#harnessId = harnessId;
+    this.#ownerId = ownerId;
+    this.#fencingToken = fencingToken;
+    this.#leaseDurationMs = leaseDurationMs;
     this.#nextId = nextId;
     this.#readOnly = readOnly;
     this.#notifyChannel = notifyChannel;
+
+    if (!readOnly && fencingToken !== undefined && leaseRenewIntervalMs > 0) {
+      this.#renewTimer = setInterval(() => {
+        void this.#renewLease();
+      }, leaseRenewIntervalMs);
+      this.#renewTimer.unref?.();
+    }
   }
 
-  /** Opens and (unless `readOnly`) migrates durable storage over a `PgDriver`. */
+  /** The `harness_id` partition managed by this storage instance. */
+  get harnessId(): string {
+    return this.#harnessId;
+  }
+
+  /** Unique writer owner identifier (`undefined` in `readOnly` mode). */
+  get ownerId(): string | undefined {
+    return this.#readOnly ? undefined : this.#ownerId;
+  }
+
+  /** Monotonic fencing token acquired for this writer lease (`undefined` in `readOnly` mode). */
+  get fencingToken(): number | undefined {
+    return this.#fencingToken;
+  }
+
+  /** Opens and (unless `readOnly`) acquires the `harnessId` writer lease over a `PgDriver`. */
   static async open(
     driver: PgDriver,
     options: PostgresStorageOptions = {},
   ): Promise<PostgresStorage> {
     const schema = createPgSchema(options);
+    const harnessId = options.harnessId ?? DEFAULT_HARNESS_ID;
+    if (harnessId.trim().length === 0) {
+      throw new Error("PostgresStorage harnessId must be a non-empty string");
+    }
+
     const readOnly = options.readOnly ?? false;
+    const leaseDurationMs = options.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
+    if (!Number.isFinite(leaseDurationMs) || leaseDurationMs < 50) {
+      throw new Error("PostgresStorage leaseDurationMs must be at least 50ms");
+    }
+    const leaseRenewIntervalMs =
+      options.leaseRenewIntervalMs ?? Math.max(25, Math.floor(leaseDurationMs / 3));
+    if (!Number.isFinite(leaseRenewIntervalMs) || leaseRenewIntervalMs < 0) {
+      throw new Error("PostgresStorage leaseRenewIntervalMs must be >= 0");
+    }
+
     const lockTimeoutMs = options.lockTimeoutMs ?? 0;
-    let writer: PgWriterConnection | undefined;
-    let lockHeld = false;
+    const instanceUuid = randomUUID();
+    const ownerId = options.ownerId ? `${options.ownerId}:${instanceUuid}` : instanceUuid;
+    let fencingToken: number | undefined;
 
     try {
       if (!readOnly) {
-        writer = await driver.acquireWriter();
-        await acquireAdvisoryLock(writer, schema, lockTimeoutMs);
-        lockHeld = true;
         if (options.autoMigrate ?? true) {
-          await applyPgMigrations(writer, schema, { migrationsDir: options.migrationsDir });
+          await applyPgMigrations(driver, schema, { migrationsDir: options.migrationsDir });
         }
+        fencingToken = await acquireHarnessLease(
+          driver.reader,
+          schema,
+          harnessId,
+          ownerId,
+          leaseDurationMs,
+          lockTimeoutMs,
+        );
+        await driver.reader.query(
+          `INSERT INTO ${schema.tables.durableMetadata} (harness_id, next_id, next_seq)
+           VALUES ($1, 2, 1)
+           ON CONFLICT (harness_id) DO NOTHING`,
+          [harnessId],
+        );
       }
 
-      const queryExecutor: PgExecutor = writer ?? driver.reader;
-      const metaRes = await queryExecutor.query<{ next_id: unknown; next_seq: unknown }>(
-        `SELECT next_id, next_seq FROM ${schema.tables.durableMetadata} WHERE singleton = 1`,
+      const metaRes = await driver.reader.query<{ next_id: unknown; next_seq: unknown }>(
+        `SELECT next_id, next_seq FROM ${schema.tables.durableMetadata} WHERE harness_id = $1`,
+        [harnessId],
       );
       const metadata = metaRes.rows[0];
-      if (metadata === undefined) {
-        throw new Error("Durable PostgreSQL metadata is missing");
+      if (metadata === undefined && !readOnly) {
+        throw new Error(`Durable PostgreSQL metadata is missing for harness "${harnessId}"`);
       }
 
-      const maxRes = await queryExecutor.query<{ max_id: unknown }>(
-        `SELECT COALESCE(MAX(id), 1) AS max_id FROM ${schema.tables.recordIds}`,
+      const maxRes = await driver.reader.query<{ max_id: unknown }>(
+        `SELECT COALESCE(MAX(id), 1) AS max_id FROM ${schema.tables.recordIds} WHERE harness_id = $1`,
+        [harnessId],
       );
       const maxId = toSafeInt(maxRes.rows[0]?.max_id ?? 1, "record_ids.max_id");
-      const nextId = Math.max(toSafeInt(metadata.next_id, "next_id"), maxId + 1);
+      const storedNextId = metadata === undefined ? 2 : toNextIdCounter(metadata.next_id, "next_id");
+      const nextId = Math.max(storedNextId, maxId + 1);
 
       return new PostgresStorage(
         driver,
-        writer,
         schema,
+        harnessId,
+        ownerId,
+        fencingToken,
+        leaseDurationMs,
+        leaseRenewIntervalMs,
         nextId,
         readOnly,
         options.notify?.channel,
       );
     } catch (error) {
-      if (writer !== undefined) {
-        if (lockHeld) {
-          try {
-            const [k1, k2] = schema.lockKey;
-            await writer.query("SELECT pg_advisory_unlock($1::int, $2::int)", [k1, k2]);
-          } catch {
-            // Preserve initialization error.
-          }
-        }
+      if (fencingToken !== undefined) {
         try {
-          await writer.release(!lockHeld);
+          await driver.reader.query(
+            `DELETE FROM ${schema.tables.durableLeases}
+             WHERE harness_id = $1 AND fencing_token = $2`,
+            [harnessId, fencingToken],
+          );
         } catch {
           // Preserve initialization error.
         }
@@ -241,28 +362,57 @@ export class PostgresStorage implements Storage {
     _context: Context,
   ): Promise<CommitResult> {
     this.#assertOpen();
-    if (this.#readOnly || this.#writer === undefined) {
+    if (this.#readOnly || this.#fencingToken === undefined) {
       throw new PostgresStorageReadOnlyError();
     }
-    const writer = this.#writer;
+    if (this.#leaseLost) {
+      throw new PostgresStorageLeaseLostError(
+        this.#schema.schemaName,
+        this.#harnessId,
+        this.#fencingToken,
+      );
+    }
+    const fencingToken = this.#fencingToken;
 
     return this.#trackOperation(async () => {
       const seqs: Seq[] = [];
       let refused: { error: unknown } | undefined;
       let candidateNextId = this.#nextId;
 
-      await writer.transaction(async (tx) => {
+      await this.#driver.writeTransaction(async (tx) => {
+        // Step 1: Atomically lock the lease row, verify our fencing_token, and extend expiry.
+        const leaseRes = await tx.query<{ fencing_token: unknown }>(
+          `UPDATE ${this.#schema.tables.durableLeases}
+           SET expires_at = CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'),
+               updated_at = CLOCK_TIMESTAMP()
+           WHERE harness_id = $1 AND fencing_token = $2
+           RETURNING fencing_token`,
+          [this.#harnessId, fencingToken, this.#leaseDurationMs],
+        );
+        if (leaseRes.rows.length === 0) {
+          this.#markLeaseLost();
+          throw new PostgresStorageLeaseLostError(
+            this.#schema.schemaName,
+            this.#harnessId,
+            fencingToken,
+          );
+        }
+
+        // Step 2: Read metadata watermarks for this harness.
         const metaRes = await tx.query<{ next_id: unknown; next_seq: unknown }>(
-          `SELECT next_id, next_seq FROM ${this.#schema.tables.durableMetadata} WHERE singleton = 1 FOR UPDATE`,
+          `SELECT next_id, next_seq FROM ${this.#schema.tables.durableMetadata}
+           WHERE harness_id = $1 FOR UPDATE`,
+          [this.#harnessId],
         );
         const metadata = metaRes.rows[0];
         if (metadata === undefined) {
-          throw new Error("Durable PostgreSQL metadata is missing");
+          throw new Error(`Durable PostgreSQL metadata is missing for harness "${this.#harnessId}"`);
         }
-        const storedNextId = toSafeInt(metadata.next_id, "next_id");
+        const storedNextId = toNextIdCounter(metadata.next_id, "next_id");
         let nextSeq = toSafeInt(metadata.next_seq, "next_seq");
 
-        const state = await CommitState.read(tx, this.#schema.tables, batches);
+        // Step 3: Batch validation & bulk upserts scoped to harnessId.
+        const state = await CommitState.read(tx, this.#schema.tables, this.#harnessId, batches);
         const pending = new PendingWrites();
 
         for (const writes of batches) {
@@ -278,15 +428,18 @@ export class PostgresStorage implements Storage {
           candidateNextId = Math.max(candidateNextId, this.#candidateNextId(writes));
         }
 
-        await pending.flush(tx, this.#schema.tables);
+        await pending.flush(tx, this.#schema.tables, this.#harnessId);
         if (seqs.length > 0) {
           await tx.query(
-            `UPDATE ${this.#schema.tables.durableMetadata} SET next_id = $1, next_seq = $2 WHERE singleton = 1`,
-            [Math.max(storedNextId, candidateNextId), nextSeq],
+            `UPDATE ${this.#schema.tables.durableMetadata}
+             SET next_id = $2, next_seq = $3
+             WHERE harness_id = $1`,
+            [this.#harnessId, Math.max(storedNextId, candidateNextId), nextSeq],
           );
           if (this.#notifyChannel !== undefined) {
             const payload = JSON.stringify({
               schema: this.#schema.schemaName,
+              harnessId: this.#harnessId,
               seqFrom: seqs[0],
               seqTo: seqs[seqs.length - 1],
               count: seqs.length,
@@ -327,9 +480,9 @@ export class PostgresStorage implements Storage {
   ): Promise<Page<ConversationRecord, Cursor>> {
     return this.#trackOperation(async () => {
       const start = scanStart(query.order, cursor, "ascending");
-      const scan = scanSql(start);
-      const clauses = [scan.clause];
-      const params: unknown[] = [scan.param];
+      const scan = scanSql(start, 2);
+      const clauses = ["harness_id = $1", scan.clause];
+      const params: unknown[] = [this.#harnessId, scan.param];
 
       if (query.ownerConversationId !== undefined) {
         params.push(query.ownerConversationId);
@@ -394,8 +547,8 @@ export class PostgresStorage implements Storage {
   task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
     return this.#trackOperation(async () => {
       const res = await this.#driver.reader.query<{ record: unknown }>(
-        `SELECT record FROM ${this.#schema.tables.tasks} WHERE id = $1`,
-        [id],
+        `SELECT record FROM ${this.#schema.tables.tasks} WHERE harness_id = $1 AND id = $2`,
+        [this.#harnessId, id],
       );
       const row = res.rows[0];
       return row === undefined ? undefined : decodeJsonb<StoredTask>(row.record);
@@ -410,9 +563,9 @@ export class PostgresStorage implements Storage {
   ): Promise<Page<StoredTask, Cursor>> {
     return this.#trackOperation(async () => {
       const start = scanStart(query.order, cursor, "ascending");
-      const scan = scanSql(start);
-      const clauses = [scan.clause];
-      const params: unknown[] = [scan.param];
+      const scan = scanSql(start, 2);
+      const clauses = ["harness_id = $1", scan.clause];
+      const params: unknown[] = [this.#harnessId, scan.param];
 
       if (query.conversationId !== undefined) {
         params.push(query.conversationId);
@@ -453,8 +606,8 @@ export class PostgresStorage implements Storage {
   submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {
     return this.#trackOperation(async () => {
       const res = await this.#driver.reader.query<{ record: unknown }>(
-        `SELECT record FROM ${this.#schema.tables.submissions} WHERE id = $1`,
-        [id],
+        `SELECT record FROM ${this.#schema.tables.submissions} WHERE harness_id = $1 AND id = $2`,
+        [this.#harnessId, id],
       );
       const row = res.rows[0];
       return row === undefined ? undefined : decodeJsonb<SubmissionRecord>(row.record);
@@ -469,9 +622,9 @@ export class PostgresStorage implements Storage {
   ): Promise<Page<SubmissionRecord, Cursor>> {
     return this.#trackOperation(async () => {
       const start = scanStart(query.order, cursor, "ascending");
-      const scan = scanSql(start);
-      const clauses = [scan.clause];
-      const params: unknown[] = [scan.param];
+      const scan = scanSql(start, 2);
+      const clauses = ["harness_id = $1", scan.clause];
+      const params: unknown[] = [this.#harnessId, scan.param];
 
       if (query.conversationId !== undefined) {
         params.push(query.conversationId);
@@ -505,9 +658,9 @@ export class PostgresStorage implements Storage {
     return this.#trackOperation(async () => {
       const res = await this.#driver.reader.query<{ record: unknown }>(
         `SELECT record FROM ${this.#schema.tables.submissions}
-         WHERE conversation_id = $1 AND request_id = $2
+         WHERE harness_id = $1 AND conversation_id = $2 AND request_id = $3
          LIMIT 1`,
-        [conversationId, requestId],
+        [this.#harnessId, conversationId, requestId],
       );
       const row = res.rows[0];
       return row === undefined ? undefined : decodeJsonb<SubmissionRecord>(row.record);
@@ -524,14 +677,17 @@ export class PostgresStorage implements Storage {
       const sql =
         at === "current"
           ? `SELECT record FROM ${this.#schema.tables.documents}
-             WHERE kind = $1 AND scope_kind = $2 AND owner_id = $3 AND family = $4 AND key_value = $5
+             WHERE harness_id = $1 AND kind = $2 AND scope_kind = $3 AND owner_id = $4
+               AND family = $5 AND key_value = $6
                AND retired_at IS NULL
              ORDER BY created_at DESC LIMIT 1`
           : `SELECT record FROM ${this.#schema.tables.documents}
-             WHERE kind = $1 AND scope_kind = $2 AND owner_id = $3 AND family = $4 AND key_value = $5
-               AND created_at <= $6 AND (retired_at IS NULL OR retired_at > $7)
+             WHERE harness_id = $1 AND kind = $2 AND scope_kind = $3 AND owner_id = $4
+               AND family = $5 AND key_value = $6
+               AND created_at <= $7 AND (retired_at IS NULL OR retired_at > $8)
              ORDER BY created_at DESC LIMIT 1`;
       const params: unknown[] = [
+        this.#harnessId,
         parts.kind,
         parts.scopeKind,
         parts.ownerId,
@@ -564,8 +720,13 @@ export class PostgresStorage implements Storage {
   ): Promise<Page<DocumentRecord, Cursor>> {
     return this.#trackOperation(async () => {
       const scope = scopeColumns(query.scope);
-      const clauses = ["scope_kind = $1", "owner_id = $2", "id > $3"];
-      const params: unknown[] = [scope.scopeKind, scope.ownerId, cursorId(cursor) ?? -1];
+      const clauses = ["harness_id = $1", "scope_kind = $2", "owner_id = $3", "id > $4"];
+      const params: unknown[] = [
+        this.#harnessId,
+        scope.scopeKind,
+        scope.ownerId,
+        cursorId(cursor) ?? -1,
+      ];
 
       if (query.kind !== undefined) {
         params.push(query.kind);
@@ -598,9 +759,46 @@ export class PostgresStorage implements Storage {
   close(_context: Context): Promise<void> {
     if (this.#closing === undefined) {
       this.#closed = true;
+      this.#stopRenewTimer();
       this.#closing = this.#closeInternal();
     }
     return this.#closing;
+  }
+
+  #stopRenewTimer(): void {
+    if (this.#renewTimer !== undefined) {
+      clearInterval(this.#renewTimer);
+      this.#renewTimer = undefined;
+    }
+  }
+
+  #markLeaseLost(): void {
+    this.#leaseLost = true;
+    this.#stopRenewTimer();
+  }
+
+  async #renewLease(): Promise<void> {
+    if (this.#closed || this.#leaseLost || this.#renewInFlight || this.#fencingToken === undefined) {
+      return;
+    }
+    this.#renewInFlight = true;
+    try {
+      const res = await this.#driver.reader.query<{ fencing_token: unknown }>(
+        `UPDATE ${this.#schema.tables.durableLeases}
+         SET expires_at = CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'),
+             updated_at = CLOCK_TIMESTAMP()
+         WHERE harness_id = $1 AND fencing_token = $2
+         RETURNING fencing_token`,
+        [this.#harnessId, this.#fencingToken, this.#leaseDurationMs],
+      );
+      if (res.rows.length === 0) {
+        this.#markLeaseLost();
+      }
+    } catch {
+      // Transient connection errors are tolerated; next heartbeat or commit() will re-verify fencing_token.
+    } finally {
+      this.#renewInFlight = false;
+    }
   }
 
   async #closeInternal(): Promise<void> {
@@ -609,18 +807,15 @@ export class PostgresStorage implements Storage {
         this.#drained = resolve;
       });
     }
-    if (this.#writer !== undefined) {
-      const [k1, k2] = this.#schema.lockKey;
-      let unlockFailed = false;
+    if (this.#fencingToken !== undefined && !this.#leaseLost) {
       try {
-        await this.#writer.query("SELECT pg_advisory_unlock($1::int, $2::int)", [k1, k2]);
+        await this.#driver.reader.query(
+          `DELETE FROM ${this.#schema.tables.durableLeases}
+           WHERE harness_id = $1 AND fencing_token = $2`,
+          [this.#harnessId, this.#fencingToken],
+        );
       } catch {
-        unlockFailed = true;
-      }
-      try {
-        await this.#writer.release(unlockFailed);
-      } catch {
-        // Ignore release error during close.
+        // Ignore lease cleanup error during close; TTL expiry acts as fallback.
       }
     }
     await this.#driver.close();
@@ -663,7 +858,7 @@ export class PostgresStorage implements Storage {
     if (![...actions.values()].some((action) => action.copy !== undefined)) {
       return { kind: "checked", actions };
     }
-    await pending.flush(tx, this.#schema.tables);
+    await pending.flush(tx, this.#schema.tables, this.#harnessId);
     const calls = { failed: false };
     try {
       await this.#resolveCopies(watchCalls(tx, calls), actions);
@@ -715,8 +910,8 @@ export class PostgresStorage implements Storage {
     at: DocumentPoint,
   ): Promise<StoredDocument | undefined> {
     const docRes = await executor.query<{ record: unknown }>(
-      `SELECT record FROM ${this.#schema.tables.documents} WHERE id = $1`,
-      [id],
+      `SELECT record FROM ${this.#schema.tables.documents} WHERE harness_id = $1 AND id = $2`,
+      [this.#harnessId, id],
     );
     const row = docRes.rows[0];
     if (row === undefined) return undefined;
@@ -735,9 +930,9 @@ export class PostgresStorage implements Storage {
       content: unknown;
     }>(
       `SELECT seq, kind, version, content FROM ${this.#schema.tables.documentRevisions}
-       WHERE document_id = $1 AND kind = 'base' AND seq <= $2
+       WHERE harness_id = $1 AND document_id = $2 AND kind = 'base' AND seq <= $3
        ORDER BY seq DESC LIMIT 1`,
-      [id, upper],
+      [this.#harnessId, id, upper],
     );
     const base = baseRes.rows[0];
     if (base === undefined) {
@@ -755,9 +950,9 @@ export class PostgresStorage implements Storage {
       content: unknown;
     }>(
       `SELECT seq, kind, version, content FROM ${this.#schema.tables.documentRevisions}
-       WHERE document_id = $1 AND seq > $2 AND seq <= $3
+       WHERE harness_id = $1 AND document_id = $2 AND seq > $3 AND seq <= $4
        ORDER BY seq ASC`,
-      [id, baseSeq, upper],
+      [this.#harnessId, id, baseSeq, upper],
     );
     for (const revision of tailRes.rows) {
       if (revision.kind !== "delta" || Number(revision.version) !== baseVersion) {
@@ -770,8 +965,8 @@ export class PostgresStorage implements Storage {
 
   async #readConversation(id: ConversationId): Promise<ConversationRecord | undefined> {
     const res = await this.#driver.reader.query<{ record: unknown }>(
-      `SELECT record FROM ${this.#schema.tables.conversations} WHERE id = $1`,
-      [id],
+      `SELECT record FROM ${this.#schema.tables.conversations} WHERE harness_id = $1 AND id = $2`,
+      [this.#harnessId, id],
     );
     const row = res.rows[0];
     return row === undefined ? undefined : decodeJsonb<ConversationRecord>(row.record);
@@ -802,8 +997,8 @@ export class PostgresStorage implements Storage {
     }
 
     const res = await this.#driver.reader.query<{ record: unknown; commit_seq: unknown }>(
-      `SELECT record, commit_seq FROM ${this.#schema.tables.entries} WHERE id = $1`,
-      [id],
+      `SELECT record, commit_seq FROM ${this.#schema.tables.entries} WHERE harness_id = $1 AND id = $2`,
+      [this.#harnessId, id],
     );
     const row = res.rows[0];
     if (row === undefined) return undefined;
@@ -839,15 +1034,15 @@ export class PostgresStorage implements Storage {
         upper === undefined
           ? await this.#driver.reader.query<{ record: unknown }>(
               `SELECT record FROM ${this.#schema.tables.entries}
-               WHERE conversation_id = $1 AND head IS NOT NULL
+               WHERE harness_id = $1 AND conversation_id = $2 AND head IS NOT NULL
                ORDER BY id DESC LIMIT 1`,
-              [conversation.id],
+              [this.#harnessId, conversation.id],
             )
           : await this.#driver.reader.query<{ record: unknown }>(
               `SELECT record FROM ${this.#schema.tables.entries}
-               WHERE conversation_id = $1 AND head IS NOT NULL AND id <= $2
+               WHERE harness_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id <= $3
                ORDER BY id DESC LIMIT 1`,
-              [conversation.id, upper],
+              [this.#harnessId, conversation.id, upper],
             );
       if (res.rows[0] !== undefined) {
         return decodeJsonb<EntryRecord & { readonly head: EntryId }>(res.rows[0].record);
@@ -884,8 +1079,8 @@ export class PostgresStorage implements Storage {
 
     const values: EntryRecord[] = [];
     while (true) {
-      const clauses = ["conversation_id = $1"];
-      const params: unknown[] = [conversation.id];
+      const clauses = ["harness_id = $1", "conversation_id = $2"];
+      const params: unknown[] = [this.#harnessId, conversation.id];
       if (query.minEntryId !== undefined) {
         params.push(query.minEntryId);
         clauses.push(`id >= $${params.length}`);
@@ -949,8 +1144,8 @@ export class PostgresStorage implements Storage {
 
     const values: EntryRecord[] = [];
     for (const segment of segments.reverse()) {
-      const clauses = ["conversation_id = $1"];
-      const params: unknown[] = [segment.conversationId];
+      const clauses = ["harness_id = $1", "conversation_id = $2"];
+      const params: unknown[] = [this.#harnessId, segment.conversationId];
       if (lower !== undefined) {
         params.push(lower);
         clauses.push(`id >= $${params.length}`);

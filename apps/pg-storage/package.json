@@ -1,5 +1,5 @@
 {
-  "name": "@pi-durable/pg-storage",
+  "name": "pi-durable-pg",
   "version": "0.1.0",
   "description": "PostgreSQL Storage backend for @earendil-works/pi-durable",
   "type": "module",

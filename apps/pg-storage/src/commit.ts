@@ -137,6 +137,7 @@ export class CommitState {
   static async read(
     executor: PgExecutor,
     tables: Record<PgTableKey, string>,
+    harnessId: string,
     batches: readonly (readonly StorageWrite[])[],
   ): Promise<CommitState> {
     const ids = new Set<number>();
@@ -170,8 +171,9 @@ export class CommitState {
     const recordIds = new Map<number, ClaimTable>();
     if (ids.size > 0) {
       const res = await executor.query<{ id: unknown; record_type: ClaimTable }>(
-        `SELECT id, record_type FROM ${tables.recordIds} WHERE id = ANY($1::bigint[])`,
-        [[...ids]],
+        `SELECT id, record_type FROM ${tables.recordIds}
+         WHERE harness_id = $1 AND id = ANY($2::bigint[])`,
+        [harnessId, [...ids]],
       );
       for (const row of res.rows) {
         recordIds.set(toSafeInt(row.id, "record_ids.id"), row.record_type);
@@ -181,8 +183,9 @@ export class CommitState {
     const documents = new Map<DocumentId, DocumentRecord>();
     if (documentIds.size > 0) {
       const res = await executor.query<{ record: unknown }>(
-        `SELECT record FROM ${tables.documents} WHERE id = ANY($1::bigint[])`,
-        [[...documentIds]],
+        `SELECT record FROM ${tables.documents}
+         WHERE harness_id = $1 AND id = ANY($2::bigint[])`,
+        [harnessId, [...documentIds]],
       );
       for (const row of res.rows) {
         const record = decodeJsonb<DocumentRecord>(row.record);
@@ -195,10 +198,11 @@ export class CommitState {
       const res = await executor.query<{ document_id: unknown; version: number | null }>(
         `SELECT r.id AS document_id, (
           SELECT version FROM ${tables.documentRevisions}
-          WHERE document_id = r.id ORDER BY seq DESC LIMIT 1
+          WHERE harness_id = $1 AND document_id = r.id
+          ORDER BY seq DESC LIMIT 1
         ) AS version
-        FROM unnest($1::bigint[]) AS r(id)`,
-        [[...deltaIds]],
+        FROM unnest($2::bigint[]) AS r(id)`,
+        [harnessId, [...deltaIds]],
       );
       for (const row of res.rows) {
         if (row.version !== null) {
@@ -210,7 +214,7 @@ export class CommitState {
       }
     }
 
-    const current = await readCurrent(executor, tables, addresses);
+    const current = await readCurrent(executor, tables, harnessId, addresses);
     return new CommitState(recordIds, documents, versions, current);
   }
 
@@ -331,6 +335,7 @@ export class CommitState {
 async function readCurrent(
   executor: PgExecutor,
   tables: Record<PgTableKey, string>,
+  harnessId: string,
   addresses: Map<string, AddressParts>,
 ): Promise<Map<string, DocumentId | undefined>> {
   const current = new Map<string, DocumentId | undefined>();
@@ -354,17 +359,18 @@ async function readCurrent(
     key_value: string;
   }>(
     `SELECT d.id, d.kind, d.scope_kind, d.owner_id, d.family, d.key_value
-     FROM jsonb_to_recordset($1::jsonb) AS a(
+     FROM jsonb_to_recordset($2::jsonb) AS a(
        kind text, scope_kind text, owner_id bigint, family smallint, key_value text
      )
      JOIN ${tables.documents} AS d
-       ON d.kind = a.kind
+       ON d.harness_id = $1
+       AND d.kind = a.kind
        AND d.scope_kind = a.scope_kind
        AND d.owner_id = a.owner_id
        AND d.family = a.family
        AND d.key_value = a.key_value
      WHERE d.retired_at IS NULL`,
-    [JSON.stringify(payload)],
+    [harnessId, JSON.stringify(payload)],
   );
 
   for (const row of res.rows) {
@@ -427,7 +433,7 @@ interface RevisionRowObj {
 
 /**
  * Accumulates net writes across accepted batches in a `commit()` call and flushes each table
- * in one bulk PostgreSQL `jsonb_to_recordset` statement.
+ * in one bulk PostgreSQL `jsonb_to_recordset` statement scoped to `harnessId`.
  */
 export class PendingWrites {
   #recordIds = new Map<number, ClaimTable>();
@@ -532,67 +538,71 @@ export class PendingWrites {
     this.#revisions.delete(id);
   }
 
-  async flush(executor: PgExecutor, tables: Record<PgTableKey, string>): Promise<void> {
+  async flush(
+    executor: PgExecutor,
+    tables: Record<PgTableKey, string>,
+    harnessId: string,
+  ): Promise<void> {
     if (this.#recordIds.size > 0) {
       const rows = [...this.#recordIds].map(([id, record_type]) => ({ id, record_type }));
       await executor.query(
-        `INSERT INTO ${tables.recordIds} (id, record_type)
-         SELECT id, record_type
-         FROM jsonb_to_recordset($1::jsonb) AS r(id bigint, record_type text)
-         ON CONFLICT (id) DO NOTHING`,
-        [JSON.stringify(rows)],
+        `INSERT INTO ${tables.recordIds} (harness_id, id, record_type)
+         SELECT $1, id, record_type
+         FROM jsonb_to_recordset($2::jsonb) AS r(id bigint, record_type text)
+         ON CONFLICT (harness_id, id) DO NOTHING`,
+        [harnessId, JSON.stringify(rows)],
       );
     }
 
     if (this.#conversations.length > 0) {
       await executor.query(
-        `INSERT INTO ${tables.conversations} (id, owner_conversation_id, owner_task_id, record)
-         SELECT id, owner_conversation_id, owner_task_id, record
-         FROM jsonb_to_recordset($1::jsonb)
+        `INSERT INTO ${tables.conversations} (harness_id, id, owner_conversation_id, owner_task_id, record)
+         SELECT $1, id, owner_conversation_id, owner_task_id, record
+         FROM jsonb_to_recordset($2::jsonb)
            AS r(id bigint, owner_conversation_id bigint, owner_task_id bigint, record jsonb)`,
-        [JSON.stringify(this.#conversations)],
+        [harnessId, JSON.stringify(this.#conversations)],
       );
     }
 
     if (this.#entries.length > 0) {
       await executor.query(
-        `INSERT INTO ${tables.entries} (id, conversation_id, head, commit_seq, record)
-         SELECT id, conversation_id, head, commit_seq, record
-         FROM jsonb_to_recordset($1::jsonb)
+        `INSERT INTO ${tables.entries} (harness_id, id, conversation_id, head, commit_seq, record)
+         SELECT $1, id, conversation_id, head, commit_seq, record
+         FROM jsonb_to_recordset($2::jsonb)
            AS r(id bigint, conversation_id bigint, head bigint, commit_seq bigint, record jsonb)`,
-        [JSON.stringify(this.#entries)],
+        [harnessId, JSON.stringify(this.#entries)],
       );
     }
 
     if (this.#tasks.size > 0) {
       await executor.query(
-        `INSERT INTO ${tables.tasks} (id, conversation_id, kind, status, abort_requested, background, record)
-         SELECT id, conversation_id, kind, status, abort_requested, background, record
-         FROM jsonb_to_recordset($1::jsonb)
+        `INSERT INTO ${tables.tasks} (harness_id, id, conversation_id, kind, status, abort_requested, background, record)
+         SELECT $1, id, conversation_id, kind, status, abort_requested, background, record
+         FROM jsonb_to_recordset($2::jsonb)
            AS r(id bigint, conversation_id bigint, kind text, status text, abort_requested boolean, background boolean, record jsonb)
-         ON CONFLICT (id) DO UPDATE SET
+         ON CONFLICT (harness_id, id) DO UPDATE SET
            conversation_id = EXCLUDED.conversation_id,
            kind = EXCLUDED.kind,
            status = EXCLUDED.status,
            abort_requested = EXCLUDED.abort_requested,
            background = EXCLUDED.background,
            record = EXCLUDED.record`,
-        [JSON.stringify([...this.#tasks.values()])],
+        [harnessId, JSON.stringify([...this.#tasks.values()])],
       );
     }
 
     if (this.#submissions.size > 0) {
       await executor.query(
-        `INSERT INTO ${tables.submissions} (id, conversation_id, request_id, status, record)
-         SELECT id, conversation_id, request_id, status, record
-         FROM jsonb_to_recordset($1::jsonb)
+        `INSERT INTO ${tables.submissions} (harness_id, id, conversation_id, request_id, status, record)
+         SELECT $1, id, conversation_id, request_id, status, record
+         FROM jsonb_to_recordset($2::jsonb)
            AS r(id bigint, conversation_id bigint, request_id text, status text, record jsonb)
-         ON CONFLICT (id) DO UPDATE SET
+         ON CONFLICT (harness_id, id) DO UPDATE SET
            conversation_id = EXCLUDED.conversation_id,
            request_id = EXCLUDED.request_id,
            status = EXCLUDED.status,
            record = EXCLUDED.record`,
-        [JSON.stringify([...this.#submissions.values()])],
+        [harnessId, JSON.stringify([...this.#submissions.values()])],
       );
     }
 
@@ -600,21 +610,22 @@ export class PendingWrites {
       const docRows: DocumentRowObject[] = [...this.#documents.values()].map(documentRowObject);
       await executor.query(
         `INSERT INTO ${tables.documents}
-           (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
-         SELECT id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record
-         FROM jsonb_to_recordset($1::jsonb)
+           (harness_id, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
+         SELECT $1, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record
+         FROM jsonb_to_recordset($2::jsonb)
            AS r(id bigint, kind text, family smallint, key_value text, scope_kind text, owner_id bigint, created_at bigint, retired_at bigint, record jsonb)
-         ON CONFLICT (id) DO UPDATE SET
+         ON CONFLICT (harness_id, id) DO UPDATE SET
            retired_at = EXCLUDED.retired_at,
            record = EXCLUDED.record`,
-        [JSON.stringify(docRows)],
+        [harnessId, JSON.stringify(docRows)],
       );
     }
 
     if (this.#cleared.size > 0) {
       await executor.query(
-        `DELETE FROM ${tables.documentRevisions} WHERE document_id = ANY($1::bigint[])`,
-        [[...this.#cleared]],
+        `DELETE FROM ${tables.documentRevisions}
+         WHERE harness_id = $1 AND document_id = ANY($2::bigint[])`,
+        [harnessId, [...this.#cleared]],
       );
     }
 
@@ -622,11 +633,11 @@ export class PendingWrites {
       const revRows = [...this.#revisions.values()].flat();
       if (revRows.length > 0) {
         await executor.query(
-          `INSERT INTO ${tables.documentRevisions} (document_id, seq, kind, version, content)
-           SELECT document_id, seq, kind, version, content
-           FROM jsonb_to_recordset($1::jsonb)
+          `INSERT INTO ${tables.documentRevisions} (harness_id, document_id, seq, kind, version, content)
+           SELECT $1, document_id, seq, kind, version, content
+           FROM jsonb_to_recordset($2::jsonb)
              AS r(document_id bigint, seq bigint, kind text, version integer, content jsonb)`,
-          [JSON.stringify(revRows)],
+          [harnessId, JSON.stringify(revRows)],
         );
       }
     }

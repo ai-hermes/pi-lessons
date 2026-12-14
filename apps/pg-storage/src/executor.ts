@@ -11,20 +11,19 @@ export interface PgExecutor {
 }
 
 /**
- * Dedicated PostgreSQL session connection used by a single writer.
- * Holds the session-level advisory lock for the lifetime of an open writable storage.
+ * Driver facade decoupling PostgresStorage from `pg` vs `@electric-sql/pglite`.
+ *
+ * Uses short-lived pooled transactions (`readTransaction` / `writeTransaction`) rather than
+ * pinning a dedicated TCP connection per open `Harness`, allowing thousands of concurrent
+ * sessions to share a modest PostgreSQL connection pool across multiple stateless replicas.
  */
-export interface PgWriterConnection extends PgExecutor {
-  transaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T>;
-  release(destroy?: boolean): Promise<void>;
-}
-
-/** Driver facade decoupling PostgresStorage from `pg` vs `@electric-sql/pglite`. */
 export interface PgDriver {
   readonly reader: PgExecutor;
-  /** Runs a multi-statement read under a single repeatable-read read-only snapshot. */
+  /** Runs a multi-statement read under a single `REPEATABLE READ READ ONLY` snapshot. */
   readTransaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T>;
-  /** Acquires a dedicated connection for the single-writer advisory lock and commits. */
-  acquireWriter(): Promise<PgWriterConnection>;
+  /** Runs an atomic read-write transaction (`BEGIN` ... `COMMIT` / `ROLLBACK`). */
+  writeTransaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T>;
+  /** Optional per-driver cache of already-migrated schema names to avoid redundant checks on shared pools. */
+  readonly migratedSchemas?: Set<string>;
   close(): Promise<void>;
 }

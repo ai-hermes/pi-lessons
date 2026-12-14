@@ -6,13 +6,13 @@ const MAX_IDENT_LENGTH = 63;
 /**
  * Table names managed by PostgresStorage.
  *
- * Multi-instance isolation uses PostgreSQL schemas (`options.schema`) rather than
- * table name prefixes. If you ever need table prefixes inside a shared schema,
- * prepend the validated prefix to these table names and to the table/index names
- * in `migrations.ts`, and include the prefix in `hashLockKey`.
+ * Multi-session / multi-tenant isolation within a shared PostgreSQL deployment is achieved
+ * via the `harness_id` primary-key prefix column on every table, while `options.schema`
+ * controls which PostgreSQL schema holds the shared table set.
  */
 const TABLE_NAMES = {
   durableSchema: "durable_schema",
+  durableLeases: "durable_leases",
   durableMetadata: "durable_metadata",
   recordIds: "record_ids",
   conversations: "conversations",
@@ -35,9 +35,7 @@ export interface PgSchema {
   readonly quotedSchema: string;
   /** Schema-qualified quoted table identifiers, e.g. `"public"."entries"`. */
   readonly tables: Record<PgTableKey, string>;
-  /** Two signed 32-bit integers used with pg_try_advisory_lock(int4, int4). */
-  readonly lockKey: readonly [number, number];
-  /** Separate advisory key for schema migrations. */
+  /** Advisory transaction lock key used only during one-time DDL schema migration. */
   readonly migrationLockKey: readonly [number, number];
 }
 
@@ -84,7 +82,6 @@ export function createPgSchema(options: PgSchemaOptions = {}): PgSchema {
     schemaName,
     quotedSchema,
     tables,
-    lockKey: hashLockKey("pi-durable:writer", schemaName),
     migrationLockKey: hashLockKey("pi-durable:migration", schemaName),
   };
 }

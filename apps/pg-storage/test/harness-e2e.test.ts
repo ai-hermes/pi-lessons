@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
+  type Context as AiContext,
   type Model,
   type ProviderStreams,
 } from "@earendil-works/pi-ai";
@@ -15,7 +16,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
-import { openPGliteStorage } from "../src/index";
+import { createStoragePoolFromDriver, fromPGlite, openPGliteStorage } from "../src/index";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -52,16 +53,18 @@ function makeAssistantMessage(text: string): AssistantMessage {
   };
 }
 
-function createFakeModels(replyFn: (callIndex: number, signal?: AbortSignal) => Promise<string>) {
+function createFakeModels(
+  replyFn: (callIndex: number, signal?: AbortSignal, aiCtx?: AiContext) => Promise<string>,
+) {
   let calls = 0;
   const models = createModels();
 
-  const runStream: ProviderStreams["stream"] = (_model, _transcript, options) => {
+  const runStream: ProviderStreams["stream"] = (_model, aiCtx, options) => {
     const callIndex = ++calls;
     const stream = createAssistantMessageEventStream();
     void (async () => {
       try {
-        const text = await replyFn(callIndex, options?.signal);
+        const text = await replyFn(callIndex, options?.signal, aiCtx);
         const msg = makeAssistantMessage(text);
         stream.push({ type: "done", reason: "stop", message: msg });
       } catch (err) {
@@ -107,17 +110,18 @@ function extractText(
   return first?.type === "text" && typeof first.text === "string" ? first.text : "";
 }
 
-async function runSingleTurn(storage: Storage): Promise<string> {
-  const { models } = createFakeModels(async () => "Paris is the capital of France.");
+async function runTurnOnReplica(
+  storage: Storage,
+  prompt: string,
+  replyFn: (callIndex: number, signal?: AbortSignal, aiCtx?: AiContext) => Promise<string>,
+): Promise<string> {
+  const { models } = createFakeModels(replyFn);
   const harness = await Harness.open(storage, { models, registry: createRegistry() }, ctx);
   try {
     const root = await harness.root(ctx, {
       agent: { model: { provider: "fake", modelId: "fake-1" } },
     });
-    const sub = await root.submit(
-      { type: "input", content: "What is the capital of France?" },
-      ctx,
-    );
+    const sub = await root.submit({ type: "input", content: prompt }, ctx);
     const settled = await sub.wait(ctx);
     expect(settled.status).toBe("done");
     if (settled.status !== "done" || settled.type !== "input") {
@@ -132,11 +136,19 @@ async function runSingleTurn(storage: Storage): Promise<string> {
 
 describe("Harness end-to-end on PostgresStorage", () => {
   it("produces the same conversation result as MemoryStorage", async () => {
-    const memAnswer = await runSingleTurn(new MemoryStorage());
+    const memAnswer = await runTurnOnReplica(
+      new MemoryStorage(),
+      "What is the capital of France?",
+      async () => "Paris is the capital of France.",
+    );
 
     const db = new PGlite();
     const pgStorage = await openPGliteStorage(db, { ownsDb: true });
-    const pgAnswer = await runSingleTurn(pgStorage);
+    const pgAnswer = await runTurnOnReplica(
+      pgStorage,
+      "What is the capital of France?",
+      async () => "Paris is the capital of France.",
+    );
 
     expect(pgAnswer).toBe("Paris is the capital of France.");
     expect(pgAnswer).toBe(memAnswer);
@@ -145,7 +157,6 @@ describe("Harness end-to-end on PostgresStorage", () => {
   it("resumes an interrupted turn after close and reopen", async () => {
     const db = new PGlite();
     try {
-      // Phase 1: start a turn whose model call stalls until aborted by harness.close()
       let startedResolve!: () => void;
       const modelStarted = new Promise<void>((r) => {
         startedResolve = r;
@@ -158,7 +169,7 @@ describe("Harness end-to-end on PostgresStorage", () => {
         return "never";
       });
 
-      const s1 = await openPGliteStorage(db, { ownsDb: false });
+      const s1 = await openPGliteStorage(db, { harnessId: "sess_resume", ownsDb: false });
       const h1 = await Harness.open(s1, { models: fake1.models, registry: createRegistry() }, ctx);
       const root1 = await h1.root(ctx, {
         agent: { model: { provider: "fake", modelId: "fake-1" } },
@@ -168,17 +179,14 @@ describe("Harness end-to-end on PostgresStorage", () => {
         ctx,
       );
       await modelStarted;
-      // Close mid-generation (simulating process shutdown/restart)
       await h1.close(ctx);
 
-      // Phase 2: reopen PostgresStorage and Harness on the same database, then resume
       const fake2 = createFakeModels(async () => "Recovered cleanly after restart!");
-      const s2 = await openPGliteStorage(db, { ownsDb: false });
+      const s2 = await openPGliteStorage(db, { harnessId: "sess_resume", ownsDb: false });
       const h2 = await Harness.open(s2, { models: fake2.models, registry: createRegistry() }, ctx);
       try {
         h2.resume();
         const root2 = await h2.root(ctx);
-        // Submitting with the same requestId deduplicates to the original submission
         const sub2 = await root2.submit(
           { type: "input", content: "Survive restart", requestId: "req-restart-1" },
           ctx,
@@ -194,6 +202,51 @@ describe("Harness end-to-end on PostgresStorage", () => {
       } finally {
         await h2.close(ctx);
       }
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("scales horizontally across replicas: parallel user sessions + cross-replica multi-turn handoff", async () => {
+    const db = new PGlite();
+    // Simulate two stateless Web Server replicas sharing the same PostgreSQL database
+    const replica1 = createStoragePoolFromDriver(fromPGlite(db, { ownsDb: false }), {
+      ownerId: "web-pod-1",
+    });
+    const replica2 = createStoragePoolFromDriver(fromPGlite(db, { ownsDb: false }), {
+      ownerId: "web-pod-2",
+    });
+
+    try {
+      // 1. User A ("sess_zhang_1") on Replica 1 and User B ("sess_li_1") on Replica 2 run concurrently!
+      const [zhangTurn1, liTurn1] = await Promise.all([
+        replica1
+          .open("sess_zhang_1")
+          .then((s) => runTurnOnReplica(s, "Hello from Zhang turn 1", async () => "Hi Zhang (turn 1)")),
+        replica2
+          .open("sess_li_1")
+          .then((s) => runTurnOnReplica(s, "Hello from Li turn 1", async () => "Hi Li (turn 1)")),
+      ]);
+
+      expect(zhangTurn1).toBe("Hi Zhang (turn 1)");
+      expect(liTurn1).toBe("Hi Li (turn 1)");
+
+      // 2. Load balancer routes Zhang's Turn 2 to Replica 2 — Replica 2 seamlessly sees Turn 1 history!
+      let seenMessageCountOnReplica2 = 0;
+      const zhangTurn2Storage = await replica2.open("sess_zhang_1");
+      const zhangTurn2 = await runTurnOnReplica(
+        zhangTurn2Storage,
+        "Follow-up from Zhang turn 2",
+        async (_call, _sig, aiCtx) => {
+          seenMessageCountOnReplica2 = aiCtx?.messages.length ?? 0;
+          return "Hi Zhang (turn 2 on replica 2)";
+        },
+      );
+
+      expect(zhangTurn2).toBe("Hi Zhang (turn 2 on replica 2)");
+      // Transcript on Replica 2 includes Turn 1 user + Turn 1 assistant + Turn 2 user (= 3 messages),
+      // and zero messages from Li's session!
+      expect(seenMessageCountOnReplica2).toBe(3);
     } finally {
       await db.close();
     }

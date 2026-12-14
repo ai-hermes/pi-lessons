@@ -8,7 +8,12 @@ import {
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AssistantEntry, createRegistry, Harness } from "@earendil-works/pi-durable";
 import { PGlite } from "@electric-sql/pglite";
-import { openPGliteStorage, openPostgresStorage } from "../src/index";
+import {
+  createPostgresStoragePool,
+  createStoragePoolFromDriver,
+  fromPGlite,
+  type PostgresStoragePool,
+} from "../src/index";
 
 const ctx = BACKGROUND_CONTEXT;
 
@@ -71,46 +76,55 @@ function createDemoModels(reply: string) {
   return models;
 }
 
-async function main() {
-  const databaseUrl = process.env.DATABASE_URL;
-  const storage = databaseUrl
-    ? await openPostgresStorage(databaseUrl, {
-        schema: process.env.PG_SCHEMA ?? "public",
-        notify: { channel: "pi_durable_commits" },
-      })
-    : await openPGliteStorage(new PGlite(), { ownsDb: true });
-
-  console.log(
-    databaseUrl
-      ? `Connected to PostgreSQL (${databaseUrl})`
-      : "Running with in-process PGlite (set DATABASE_URL for real PostgreSQL)",
-  );
-
+async function runSessionTurn(pool: PostgresStoragePool, harnessId: string, prompt: string) {
+  const storage = await pool.open(harnessId);
   const harness = await Harness.open(
     storage,
     {
-      models: createDemoModels("Hello from @earendil-works/pi-durable backed by PostgreSQL!"),
+      models: createDemoModels(`Reply for [${harnessId}]: processed "${prompt}"`),
       registry: createRegistry(),
     },
     ctx,
   );
-
   try {
     const root = await harness.root(ctx, {
       agent: { model: { provider: "demo", modelId: "demo-1" } },
     });
-    const sub = await root.submit(
-      { type: "input", content: "Say hello from PostgreSQL", requestId: "demo-req-1" },
-      ctx,
-    );
+    const sub = await root.submit({ type: "input", content: prompt }, ctx);
     const settled = await sub.wait(ctx);
     if (settled.status === "done" && settled.type === "input") {
       const answer = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), ctx);
       const msg = answer?.model?.[0];
-      console.log("Assistant answer:", msg && "content" in msg ? msg.content : msg);
+      console.log(`[${harnessId}]`, msg && "content" in msg ? msg.content : msg);
     }
   } finally {
     await harness.close(ctx);
+  }
+}
+
+async function main() {
+  const databaseUrl = process.env.DATABASE_URL;
+  const storagePool = databaseUrl
+    ? await createPostgresStoragePool(databaseUrl, {
+        schema: process.env.PG_SCHEMA ?? "public",
+        notify: { channel: "pi_durable_commits" },
+      })
+    : createStoragePoolFromDriver(fromPGlite(new PGlite(), { ownsDb: true }));
+
+  console.log(
+    databaseUrl
+      ? `Connected to shared PostgreSQL pool (${databaseUrl})`
+      : "Running shared storage pool with in-process PGlite (set DATABASE_URL for real PostgreSQL)",
+  );
+
+  try {
+    // Run two distinct user sessions concurrently against the same schema & pool
+    await Promise.all([
+      runSessionTurn(storagePool, "sess_alice_01", "Hello from Alice"),
+      runSessionTurn(storagePool, "sess_bob_01", "Hello from Bob"),
+    ]);
+  } finally {
+    await storagePool.close();
   }
 }
 

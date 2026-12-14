@@ -1,4 +1,4 @@
-import type { PgDriver, PgExecutor, PgQueryResult, PgWriterConnection } from "../executor";
+import type { PgDriver, PgExecutor, PgQueryResult } from "../executor";
 
 /** Structural subset of `@electric-sql/pglite`'s PGlite class so pglite remains an optional peer dependency. */
 export interface PGliteLike {
@@ -14,19 +14,15 @@ export interface PGliteDriverOptions {
   readonly ownsDb?: boolean;
 }
 
-/**
- * Wraps a PGlite instance into a `PgDriver`.
- * Because PGlite uses a single WASM PostgreSQL connection, all operations are serialized
- * through an internal async mutex so transactions never interleave with concurrent reads.
- */
-export function fromPGlite(
-  db: PGliteLike,
-  options: PGliteDriverOptions = {},
-): PgDriver {
-  const ownsDb = options.ownsDb ?? false;
-  let queue: Promise<void> = Promise.resolve();
+type PGliteSerializer = <T>(fn: () => Promise<T>) => Promise<T>;
+const pgliteQueues = new WeakMap<PGliteLike, PGliteSerializer>();
 
-  const serialize = async <T>(fn: () => Promise<T>): Promise<T> => {
+function getPGliteSerializer(db: PGliteLike): PGliteSerializer {
+  let serialize = pgliteQueues.get(db);
+  if (serialize !== undefined) return serialize;
+
+  let queue: Promise<void> = Promise.resolve();
+  serialize = async <T>(fn: () => Promise<T>): Promise<T> => {
     const prev = queue;
     let release!: () => void;
     queue = new Promise<void>((resolve) => {
@@ -39,6 +35,22 @@ export function fromPGlite(
       release();
     }
   };
+  pgliteQueues.set(db, serialize);
+  return serialize;
+}
+
+/**
+ * Wraps a PGlite instance into a `PgDriver`.
+ * Because PGlite uses a single WASM PostgreSQL connection, all operations against the same
+ * `PGlite` instance are serialized through a shared async mutex so transactions never interleave.
+ */
+export function fromPGlite(
+  db: PGliteLike,
+  options: PGliteDriverOptions = {},
+): PgDriver {
+  const ownsDb = options.ownsDb ?? false;
+  const migratedSchemas = new Set<string>();
+  const serialize = getPGliteSerializer(db);
 
   const rawExec: PgExecutor = {
     async query<R = Record<string, unknown>>(
@@ -61,6 +73,7 @@ export function fromPGlite(
 
   return {
     reader,
+    migratedSchemas,
     readTransaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T> {
       return serialize(async () => {
         await rawExec.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
@@ -78,30 +91,22 @@ export function fromPGlite(
         }
       });
     },
-    async acquireWriter(): Promise<PgWriterConnection> {
-      return {
-        query: reader.query,
-        transaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T> {
-          return serialize(async () => {
-            await rawExec.query("BEGIN");
-            try {
-              const result = await fn(rawExec);
-              await rawExec.query("COMMIT");
-              return result;
-            } catch (error) {
-              try {
-                await rawExec.query("ROLLBACK");
-              } catch {
-                // ignore
-              }
-              throw error;
-            }
-          });
-        },
-        async release(): Promise<void> {
-          // Single-connection PGlite has nothing separate to release.
-        },
-      };
+    writeTransaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T> {
+      return serialize(async () => {
+        await rawExec.query("BEGIN");
+        try {
+          const result = await fn(rawExec);
+          await rawExec.query("COMMIT");
+          return result;
+        } catch (error) {
+          try {
+            await rawExec.query("ROLLBACK");
+          } catch {
+            // ignore
+          }
+          throw error;
+        }
+      });
     },
     async close(): Promise<void> {
       if (ownsDb) {

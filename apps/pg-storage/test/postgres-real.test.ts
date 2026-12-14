@@ -9,8 +9,9 @@ import { commitWrites, registerStorageConformance } from "@earendil-works/pi-dur
 import { Client, Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  createPgSchema,
+  createPostgresStoragePool,
   openPostgresStorage,
+  PostgresStorageLeaseLostError,
   PostgresStorageLocked,
   quoteIdent,
 } from "../src/index";
@@ -35,7 +36,10 @@ if (DATABASE_URL) {
     "PostgresStorage (Real PostgreSQL)",
     async (use) => {
       const schema = randomSchema("pi_conf");
-      const storage = await openPostgresStorage(DATABASE_URL, { schema });
+      const storage = await openPostgresStorage(DATABASE_URL, {
+        schema,
+        harnessId: `conf_${randomBytes(4).toString("hex")}`,
+      });
       try {
         await use(storage);
       } finally {
@@ -49,7 +53,7 @@ if (DATABASE_URL) {
     },
   );
 
-  describe("PostgresStorage (Real PostgreSQL concurrency, fencing & NOTIFY)", () => {
+  describe("PostgresStorage (Real PostgreSQL multi-replica concurrency, lease fencing & NOTIFY)", () => {
     beforeAll(async () => {
       await adminPool.query("SELECT 1");
     });
@@ -58,40 +62,48 @@ if (DATABASE_URL) {
       await adminPool.end();
     });
 
-    it("enforces single-writer advisory lock and supports lockTimeoutMs handoff", async () => {
-      const schema = randomSchema("pi_lock");
-      const s1 = await openPostgresStorage(DATABASE_URL, { schema });
-      try {
-        // Immediate fail when lock is held
-        await expect(openPostgresStorage(DATABASE_URL, { schema })).rejects.toThrow(
-          PostgresStorageLocked,
-        );
+    it("runs multiple harnessIds in parallel on a shared pool while locking individual harnessIds", async () => {
+      const schema = randomSchema("pi_pool");
+      const pod1 = await createPostgresStoragePool(DATABASE_URL, { schema, ownerId: "pod-1" });
+      const pod2 = await createPostgresStoragePool(DATABASE_URL, { schema, ownerId: "pod-2" });
 
-        // Waiting writer succeeds once s1 closes
+      try {
+        const [sessA, sessB] = await Promise.all([pod1.open("sess_a"), pod2.open("sess_b")]);
+        // Same harnessId on pod2 rejects immediately while pod1 holds the lease
+        await expect(pod2.open("sess_a")).rejects.toThrow(PostgresStorageLocked);
+
+        await Promise.all([
+          commitWrites(sessA, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], ctx),
+          commitWrites(sessB, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], ctx),
+        ]);
+
+        // Waiting handoff on sess_a once pod1 closes
         const closeTimer = setTimeout(() => {
-          void s1.close(ctx);
-        }, 120);
+          void sessA.close(ctx);
+        }, 100);
         try {
-          const s2 = await openPostgresStorage(DATABASE_URL, { schema, lockTimeoutMs: 3000 });
-          try {
-            await commitWrites(s2, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], ctx);
-            expect(await s2.conversation(ROOT_CONVERSATION_ID, ctx)).toBeDefined();
-          } finally {
-            await s2.close(ctx);
-          }
+          const sessAOnPod2 = await pod2.open("sess_a", { lockTimeoutMs: 3_000 });
+          expect(await sessAOnPod2.conversation(ROOT_CONVERSATION_ID, ctx)).toBeDefined();
+          await sessAOnPod2.close(ctx);
         } finally {
           clearTimeout(closeTimer);
         }
+
+        await sessB.close(ctx);
       } finally {
-        await s1.close(ctx);
+        await Promise.all([pod1.close(), pod2.close()]);
         await dropSchema(adminPool, schema);
       }
     });
 
     it("allows readOnly readers alongside an active writer across connections", async () => {
       const schema = randomSchema("pi_ro");
-      const writer = await openPostgresStorage(DATABASE_URL, { schema });
-      const reader = await openPostgresStorage(DATABASE_URL, { schema, readOnly: true });
+      const writer = await openPostgresStorage(DATABASE_URL, { schema, harnessId: "sess_1" });
+      const reader = await openPostgresStorage(DATABASE_URL, {
+        schema,
+        harnessId: "sess_1",
+        readOnly: true,
+      });
       try {
         await commitWrites(
           writer,
@@ -119,52 +131,53 @@ if (DATABASE_URL) {
       }
     });
 
-    it("fences writes when the writer backend is terminated (pg_terminate_backend)", async () => {
+    it("takes over expired lease and fences zombie replica commits via fencing_token", async () => {
       const schema = randomSchema("pi_fence");
-      const pgSchema = createPgSchema({ schema });
-      const [k1, k2] = pgSchema.lockKey;
-
-      const s1 = await openPostgresStorage(DATABASE_URL, { schema });
+      const zombie = await openPostgresStorage(DATABASE_URL, {
+        schema,
+        harnessId: "sess_fence",
+        leaseDurationMs: 150,
+        leaseRenewIntervalMs: 0,
+      });
       try {
-        await commitWrites(s1, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], ctx);
-
-        // Locate the backend PID holding our session advisory lock
-        const pidRes = await adminPool.query<{ pid: number }>(
-          `SELECT pid FROM pg_locks
-           WHERE locktype = 'advisory' AND classid = $1::oid AND objid = $2::oid AND granted`,
-          [k1 >>> 0, k2 >>> 0],
+        await commitWrites(
+          zombie,
+          [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }],
+          ctx,
         );
-        expect(pidRes.rows.length).toBeGreaterThanOrEqual(1);
-        const writerPid = pidRes.rows[0]!.pid;
+        await new Promise((r) => setTimeout(r, 200));
 
-        // Terminate the writer's PG backend
-        await adminPool.query("SELECT pg_terminate_backend($1)", [writerPid]);
-        await new Promise((r) => setTimeout(r, 80));
-
-        // Subsequent commit on s1 MUST reject rather than silently acquiring a new unlocked connection
-        await expect(
-          s1.commit(
-            [[{ type: "conversation", value: { id: 10 as ConversationId } }]],
-            () => {},
-            ctx,
-          ),
-        ).rejects.toThrow();
-
-        // A new writer can immediately take over because the terminated backend released the lock
-        const s2 = await openPostgresStorage(DATABASE_URL, { schema });
+        const healthy = await openPostgresStorage(DATABASE_URL, {
+          schema,
+          harnessId: "sess_fence",
+          leaseDurationMs: 5_000,
+        });
         try {
-          await commitWrites(s2, [{ type: "conversation", value: { id: 10 as ConversationId } }], ctx);
-          expect(await s2.conversation(10 as ConversationId, ctx)).toBeDefined();
+          expect(healthy.fencingToken).toBe(2);
+          await expect(
+            zombie.commit(
+              [[{ type: "conversation", value: { id: 10 as ConversationId } }]],
+              () => {},
+              ctx,
+            ),
+          ).rejects.toThrow(PostgresStorageLeaseLostError);
+
+          await commitWrites(
+            healthy,
+            [{ type: "conversation", value: { id: 10 as ConversationId } }],
+            ctx,
+          );
+          expect(await healthy.conversation(10 as ConversationId, ctx)).toBeDefined();
         } finally {
-          await s2.close(ctx);
+          await healthy.close(ctx);
         }
       } finally {
-        await s1.close(ctx);
+        await zombie.close(ctx);
         await dropSchema(adminPool, schema);
       }
     });
 
-    it("delivers LISTEN/NOTIFY commit events across connections", async () => {
+    it("delivers LISTEN/NOTIFY commit events with harnessId across connections", async () => {
       const schema = randomSchema("pi_notify");
       const channel = `ch_${randomBytes(4).toString("hex")}`;
       const listener = new Client({ connectionString: DATABASE_URL });
@@ -179,11 +192,15 @@ if (DATABASE_URL) {
 
       const writer = await openPostgresStorage(DATABASE_URL, {
         schema,
+        harnessId: "sess_notify",
         notify: { channel },
       });
       try {
-        await commitWrites(writer, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], ctx);
-        // Wait briefly for async NOTIFY delivery
+        await commitWrites(
+          writer,
+          [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }],
+          ctx,
+        );
         const deadline = Date.now() + 2000;
         while (notifications.length === 0 && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 20));
@@ -191,6 +208,7 @@ if (DATABASE_URL) {
         expect(notifications).toHaveLength(1);
         expect(JSON.parse(notifications[0]!)).toMatchObject({
           schema,
+          harnessId: "sess_notify",
           seqFrom: 1,
           seqTo: 1,
           count: 1,

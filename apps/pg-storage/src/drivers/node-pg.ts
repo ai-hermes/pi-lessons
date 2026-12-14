@@ -1,5 +1,5 @@
 import type { Pool, PoolClient, PoolConfig } from "pg";
-import type { PgDriver, PgExecutor, PgQueryResult, PgWriterConnection } from "../executor";
+import type { PgDriver, PgExecutor, PgQueryResult } from "../executor";
 
 export interface NodePgDriverOptions {
   /** Whether `close()` should also end the underlying pg.Pool. Defaults to `false` for caller-supplied pools. */
@@ -18,9 +18,22 @@ function wrapClient(client: PoolClient): PgExecutor {
   };
 }
 
-/** Wraps an existing `pg.Pool` into a `PgDriver`. */
+function isFatalConnectionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: string }).code;
+  return (
+    code === "57P01" ||
+    code === "57P02" ||
+    code === "57P03" ||
+    code === "08006" ||
+    code === "08003"
+  );
+}
+
+/** Wraps an existing `pg.Pool` into a connection-pooled `PgDriver`. */
 export function fromPgPool(pool: Pool, options: NodePgDriverOptions = {}): PgDriver {
   const ownsPool = options.ownsPool ?? false;
+  const migratedSchemas = new Set<string>();
 
   const reader: PgExecutor = {
     async query<R = Record<string, unknown>>(
@@ -34,88 +47,46 @@ export function fromPgPool(pool: Pool, options: NodePgDriverOptions = {}): PgDri
 
   return {
     reader,
+    migratedSchemas,
     async readTransaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T> {
       const client = await pool.connect();
-      let failed = false;
+      let destroy = false;
       try {
         await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
         const result = await fn(wrapClient(client));
         await client.query("COMMIT");
         return result;
       } catch (error) {
-        failed = true;
+        destroy = isFatalConnectionError(error);
         try {
           await client.query("ROLLBACK");
         } catch {
-          // Ignore rollback failure when connection is already broken.
+          destroy = true;
         }
         throw error;
       } finally {
-        client.release(failed);
+        client.release(destroy);
       }
     },
-    async acquireWriter(): Promise<PgWriterConnection> {
+    async writeTransaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T> {
       const client = await pool.connect();
-      let brokenError: Error | undefined;
-      let released = false;
-
-      const onError = (err: Error) => {
-        brokenError = err;
-      };
-      client.on("error", onError);
-
-      const assertHealthy = () => {
-        if (released) throw new Error("PostgreSQL writer connection is released");
-        if (brokenError !== undefined) throw brokenError;
-      };
-
-      const exec: PgExecutor = {
-        async query<R = Record<string, unknown>>(
-          sql: string,
-          params?: readonly unknown[],
-        ): Promise<PgQueryResult<R>> {
-          assertHealthy();
-          try {
-            const res = await client.query(sql, params as unknown[] | undefined);
-            return { rows: res.rows as R[] };
-          } catch (err) {
-            if (err instanceof Error) {
-              // Mark connection broken if terminated/closed by server
-              const code = (err as { code?: string }).code;
-              if (code === "57P01" || code === "57P02" || code === "57P03" || code === "08006" || code === "08003") {
-                brokenError = err;
-              }
-            }
-            throw err;
-          }
-        },
-      };
-
-      return {
-        query: exec.query,
-        async transaction<T>(fn: (tx: PgExecutor) => Promise<T>): Promise<T> {
-          assertHealthy();
-          await exec.query("BEGIN");
-          try {
-            const result = await fn(exec);
-            await exec.query("COMMIT");
-            return result;
-          } catch (error) {
-            try {
-              await client.query("ROLLBACK");
-            } catch {
-              // Ignore rollback failure on dead connection.
-            }
-            throw error;
-          }
-        },
-        async release(destroy?: boolean): Promise<void> {
-          if (released) return;
-          released = true;
-          client.removeListener("error", onError);
-          client.release(destroy || brokenError !== undefined);
-        },
-      };
+      let destroy = false;
+      try {
+        await client.query("BEGIN");
+        const result = await fn(wrapClient(client));
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        destroy = isFatalConnectionError(error);
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroy = true;
+        }
+        throw error;
+      } finally {
+        client.release(destroy);
+      }
     },
     async close(): Promise<void> {
       if (ownsPool) {
@@ -125,10 +96,10 @@ export function fromPgPool(pool: Pool, options: NodePgDriverOptions = {}): PgDri
   };
 }
 
-/** Creates an owned `pg.Pool` from a connection string or config and wraps it as a `PgDriver`. */
-export async function createNodePgDriver(
+/** Creates a `pg.Pool` from a connection string or config. */
+export async function createPgPool(
   connectionStringOrConfig: string | PoolConfig,
-): Promise<PgDriver> {
+): Promise<Pool> {
   const { Pool } = await import("pg");
   const config: PoolConfig =
     typeof connectionStringOrConfig === "string"
@@ -137,5 +108,13 @@ export async function createNodePgDriver(
   const pool = new Pool(config);
   // Prevent unhandled pool error events from crashing the process when an idle client disconnects.
   pool.on("error", () => {});
+  return pool;
+}
+
+/** Creates an owned `pg.Pool` from a connection string or config and wraps it as a `PgDriver`. */
+export async function createNodePgDriver(
+  connectionStringOrConfig: string | PoolConfig,
+): Promise<PgDriver> {
+  const pool = await createPgPool(connectionStringOrConfig);
   return fromPgPool(pool, { ownsPool: true });
 }
