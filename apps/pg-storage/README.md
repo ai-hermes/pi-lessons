@@ -64,6 +64,55 @@ export async function getSessionReader(sessionId: string) {
 
 ![PostgreSQL Schema & ER Diagram](./docs/er-diagram.png)
 
+## Examples
+
+`examples/` 目录下提供了两个零额外依赖、可直接运行的示例：
+
+- [`examples/harness-demo.ts`](./examples/harness-demo.ts)：演示通过 `PostgresStoragePool` 并行运行多个 `Harness` 会话（`pnpm demo`）。
+- [`examples/multi-replica-server.ts`](./examples/multi-replica-server.ts)：完整的 **HTTP Server → 路由 Handler → 业务归属表 `user_sessions` 鉴权 → `PostgresStoragePool` → `Harness`** 链路示例，包含共享 `pg.Pool`、抢租约写路径、`openReadOnly` 无锁历史查询、`409` / `503` 并发错误映射与优雅退出。
+
+### 运行多副本 Web Server 示例
+
+1. **单机免 PG 试跑（默认使用内存 PGlite）**：
+
+```bash
+pnpm exec tsx examples/multi-replica-server.ts
+```
+
+2. **双副本跨 Pod 切换模拟（连接同一个 PostgreSQL）**：
+
+```bash
+# 终端 1：启动 Pod 1
+DATABASE_URL=postgres://pi:pi@localhost:55432/pi_durable POD_NAME=web-pod-1 PORT=3001 \
+  pnpm exec tsx examples/multi-replica-server.ts
+
+# 终端 2：启动 Pod 2
+DATABASE_URL=postgres://pi:pi@localhost:55432/pi_durable POD_NAME=web-pod-2 PORT=3002 \
+  pnpm exec tsx examples/multi-replica-server.ts
+```
+
+3. **接口联调（Pod 1 创建并首轮对话 → Pod 2 无缝续接 → 任意 Pod 无锁读历史）**：
+
+```bash
+# 1) 在 Pod 1 创建会话窗口
+curl -s -X POST http://localhost:3001/api/sessions \
+  -H "x-user-id: zhang" -H "content-type: application/json" \
+  -d '{"title":"代码排障"}'
+
+# 2) 第 1 轮对话（落到 Pod 1）
+curl -s -X POST http://localhost:3001/api/sessions/<sessionId>/messages \
+  -H "x-user-id: zhang" -H "content-type: application/json" \
+  -d '{"prompt":"帮我分析报错日志","requestId":"req-1"}'
+
+# 3) 第 2 轮对话（切到 Pod 2，自动加载第 1 轮上下文续跑）
+curl -s -X POST http://localhost:3002/api/sessions/<sessionId>/messages \
+  -H "x-user-id: zhang" -H "content-type: application/json" \
+  -d '{"prompt":"把刚才那个 bug 修掉","requestId":"req-2"}'
+
+# 4) 无锁只读拉取历史（不抢占 durable_leases 租约）
+curl -s http://localhost:3002/api/sessions/<sessionId>/messages -H "x-user-id: zhang"
+```
+
 ## Development & Testing
 
 ```bash
