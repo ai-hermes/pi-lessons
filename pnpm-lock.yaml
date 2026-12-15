@@ -319,6 +319,9 @@ importers:
       '@types/pg':
         specifier: ^8.15.0
         version: 8.23.1
+      dotenv:
+        specifier: ^17.4.2
+        version: 17.4.2
       pg:
         specifier: ^8.23.1
         version: 8.23.1

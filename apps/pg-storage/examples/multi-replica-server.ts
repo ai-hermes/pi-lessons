@@ -35,13 +35,6 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
-  createAssistantMessageEventStream,
-  type AssistantMessage,
-  type Model,
-  type ProviderStreams,
-} from "@earendil-works/pi-ai";
-import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import {
   AssistantEntry,
   createRegistry,
   Harness,
@@ -58,6 +51,7 @@ import {
   type PgExecutor,
   type PostgresStoragePool,
 } from "../src/index";
+import { createExampleModels } from "./models";
 
 const ctx = BACKGROUND_CONTEXT;
 const PORT = Number(process.env.PORT ?? 3001);
@@ -66,73 +60,12 @@ const SCHEMA = process.env.PG_SCHEMA ?? "public";
 const ROOT_CONVERSATION_ID = 1 as ConversationId;
 
 // ============================================================================
-// 1. Demo 模型（实际项目替换为真实 OpenAI / Anthropic / Gemini Provider）
+// 1. 模型初始化（配置 .env 中的 DEEPSEEK_API_KEY 自动用真实 DeepSeek，否则用本地 Mock）
 // ============================================================================
-const DEMO_MODEL: Model<"openai-responses"> = {
-  id: "demo-1",
-  name: "Demo Model",
-  api: "openai-responses",
-  provider: "demo",
-  baseUrl: "http://localhost",
-  reasoning: false,
-  input: ["text"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 128_000,
-  maxTokens: 4096,
-};
-
-function makeAssistantMessage(text: string): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    api: DEMO_MODEL.api,
-    provider: DEMO_MODEL.provider,
-    model: DEMO_MODEL.id,
-    usage: {
-      input: 12,
-      output: 8,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 20,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "stop",
-    timestamp: Date.now(),
-  };
-}
-
-function createDemoModels(podName: string, sessionId: string) {
-  const models = createModels();
-  const runStream: ProviderStreams["stream"] = (_model, context) => {
-    const stream = createAssistantMessageEventStream();
-    const lastUserMsg = [...context.messages].reverse().find((m) => m.role === "user");
-    const lastText =
-      typeof lastUserMsg?.content === "string"
-        ? lastUserMsg.content
-        : JSON.stringify(lastUserMsg?.content ?? "");
-    const reply = `[${podName} | ${sessionId}] 已处理（当前共 ${context.messages.length} 条上下文）：${lastText}`;
-
-    queueMicrotask(() => {
-      stream.push({ type: "done", reason: "stop", message: makeAssistantMessage(reply) });
-    });
-    return stream;
-  };
-
-  models.setProvider(
-    createProvider<"openai-responses">({
-      id: "demo",
-      name: "Demo Provider",
-      auth: {
-        apiKey: {
-          name: "Demo Key",
-          resolve: async () => ({ auth: { type: "api_key", apiKey: "demo-key" } }),
-        },
-      },
-      models: [DEMO_MODEL],
-      api: { stream: runStream, streamSimple: runStream },
-    }),
+function getModelsForRequest(podName: string, sessionId: string) {
+  return createExampleModels(
+    (lastText, count) => `[${podName} | ${sessionId}] 已处理（当前共 ${count} 条上下文）：${lastText}`,
   );
-  return models;
 }
 
 // ============================================================================
@@ -155,10 +88,14 @@ async function initAppStorage(): Promise<AppStorage> {
       schema: SCHEMA,
       ownerId: POD_NAME, // 写入 durable_leases.owner_id 便于线上排障
       leaseDurationMs: 30_000,
+      autoMigrate: process.env.PG_AUTO_MIGRATE === "true",
       notify: { channel: "pi_durable_commits" },
     });
     const bizDb: PgExecutor = {
-      query: (sql, params) => pgPool.query(sql, params as unknown[] | undefined),
+      async query<R = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+        const res = await pgPool.query(sql, params as unknown[] | undefined);
+        return { rows: res.rows as R[] };
+      },
     };
     await ensureBusinessTables(bizDb);
     return {
@@ -287,11 +224,12 @@ async function handleSendMessage(
     // 1) 按 sessionId（harness_id）抢单写者租约；不同窗口完全并行，同窗口并发最多等 5 秒
     const storage = await app.storagePool.open(sessionId, { lockTimeoutMs: 5_000 });
 
-    // 2) 打开 pi-durable Harness，绑定模型与注册表
+    // 2) 打开 pi-durable Harness，绑定模型与注册表（配置 DEEPSEEK_API_KEY 时自动调用 DeepSeek）
+    const modelSetup = getModelsForRequest(POD_NAME, sessionId);
     harness = await Harness.open(
       storage,
       {
-        models: createDemoModels(POD_NAME, sessionId),
+        models: modelSetup.models,
         registry: createRegistry(),
       },
       ctx,
@@ -299,7 +237,7 @@ async function handleSendMessage(
 
     // 3) 获取或初始化根会话（该 harness_id 内固定 id = 1），提交用户输入并等待完成
     const root = await harness.root(ctx, {
-      agent: { model: { provider: "demo", modelId: "demo-1" } },
+      agent: { model: { provider: modelSetup.provider, modelId: modelSetup.modelId } },
     });
     const sub = await root.submit(
       { type: "input", content: prompt, ...(requestId ? { requestId } : {}) },
@@ -360,8 +298,8 @@ async function handleGetHistory(
     sendJson(res, 200, {
       pod: POD_NAME,
       sessionId,
-      entries: history.values,
-      nextCursor: history.cursor,
+      entries: history.items,
+      nextCursor: history.next,
     });
   } finally {
     await reader.close(ctx);

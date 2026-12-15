@@ -26,7 +26,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:pg": "vitest run test/postgres-real.test.ts",
-    "demo": "tsx examples/harness-demo.ts"
+    "db:init": "tsx scripts/db-init.ts",
+    "demo": "tsx examples/harness-demo.ts",
+    "walkthrough": "tsx examples/complex-walkthrough.ts",
+    "server": "tsx examples/multi-replica-server.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
@@ -49,6 +52,7 @@
     "@electric-sql/pglite": "^0.6.2",
     "@types/node": "^22.15.0",
     "@types/pg": "^8.15.0",
+    "dotenv": "^17.4.2",
     "pg": "^8.23.1",
     "tsup": "^9.0.0",
     "tsx": "^4.23.12",
