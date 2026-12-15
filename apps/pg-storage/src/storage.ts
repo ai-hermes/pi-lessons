@@ -150,6 +150,22 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Keep the generation forever; clearing the owner also fences any in-flight heartbeat. */
+async function releaseHarnessLease(
+  executor: PgExecutor,
+  schema: PgSchema,
+  harnessId: string,
+  ownerId: string,
+  fencingToken: number,
+): Promise<void> {
+  await executor.query(
+    `UPDATE ${schema.tables.durableLeases}
+     SET owner_id = '', expires_at = CLOCK_TIMESTAMP(), updated_at = CLOCK_TIMESTAMP()
+     WHERE harness_id = $1 AND owner_id = $2 AND fencing_token = $3`,
+    [harnessId, ownerId, fencingToken],
+  );
+}
+
 async function acquireHarnessLease(
   executor: PgExecutor,
   schema: PgSchema,
@@ -338,11 +354,7 @@ export class PostgresStorage implements Storage {
     } catch (error) {
       if (fencingToken !== undefined) {
         try {
-          await driver.reader.query(
-            `DELETE FROM ${schema.tables.durableLeases}
-             WHERE harness_id = $1 AND fencing_token = $2`,
-            [harnessId, fencingToken],
-          );
+          await releaseHarnessLease(driver.reader, schema, harnessId, ownerId, fencingToken);
         } catch {
           // Preserve initialization error.
         }
@@ -380,14 +392,14 @@ export class PostgresStorage implements Storage {
       let candidateNextId = this.#nextId;
 
       await this.#driver.writeTransaction(async (tx) => {
-        // Step 1: Atomically lock the lease row, verify our fencing_token, and extend expiry.
+        // Step 1: Atomically lock the lease row, verify owner + generation, and extend expiry.
         const leaseRes = await tx.query<{ fencing_token: unknown }>(
           `UPDATE ${this.#schema.tables.durableLeases}
            SET expires_at = CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'),
                updated_at = CLOCK_TIMESTAMP()
-           WHERE harness_id = $1 AND fencing_token = $2
+           WHERE harness_id = $1 AND fencing_token = $2 AND owner_id = $4
            RETURNING fencing_token`,
-          [this.#harnessId, fencingToken, this.#leaseDurationMs],
+          [this.#harnessId, fencingToken, this.#leaseDurationMs, this.#ownerId],
         );
         if (leaseRes.rows.length === 0) {
           this.#markLeaseLost();
@@ -787,9 +799,9 @@ export class PostgresStorage implements Storage {
         `UPDATE ${this.#schema.tables.durableLeases}
          SET expires_at = CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'),
              updated_at = CLOCK_TIMESTAMP()
-         WHERE harness_id = $1 AND fencing_token = $2
+         WHERE harness_id = $1 AND fencing_token = $2 AND owner_id = $4
          RETURNING fencing_token`,
-        [this.#harnessId, this.#fencingToken, this.#leaseDurationMs],
+        [this.#harnessId, this.#fencingToken, this.#leaseDurationMs, this.#ownerId],
       );
       if (res.rows.length === 0) {
         this.#markLeaseLost();
@@ -809,10 +821,12 @@ export class PostgresStorage implements Storage {
     }
     if (this.#fencingToken !== undefined && !this.#leaseLost) {
       try {
-        await this.#driver.reader.query(
-          `DELETE FROM ${this.#schema.tables.durableLeases}
-           WHERE harness_id = $1 AND fencing_token = $2`,
-          [this.#harnessId, this.#fencingToken],
+        await releaseHarnessLease(
+          this.#driver.reader,
+          this.#schema,
+          this.#harnessId,
+          this.#ownerId,
+          this.#fencingToken,
         );
       } catch {
         // Ignore lease cleanup error during close; TTL expiry acts as fallback.
