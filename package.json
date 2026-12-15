@@ -13,7 +13,10 @@
     "typecheck:opensandbox": "pnpm --filter opensandbox typecheck",
     "build:pi-opensandbox": "pnpm --filter @ai.hermes/pi-opensandbox build",
     "typecheck:pi-opensandbox": "pnpm --filter @ai.hermes/pi-opensandbox typecheck",
-    "test:pi-opensandbox": "pnpm --filter @ai.hermes/pi-opensandbox test"
+    "test:pi-opensandbox": "pnpm --filter @ai.hermes/pi-opensandbox test",
+    "build:pg-storage": "pnpm --filter pi-durable-pg build",
+    "typecheck:pg-storage": "pnpm --filter pi-durable-pg typecheck",
+    "test:pg-storage": "pnpm --filter pi-durable-pg test"
   },
   "license": "ISC",
   "packageManager": "pnpm@11.22.0"

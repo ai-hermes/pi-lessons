@@ -1,0 +1,62 @@
+{
+  "name": "pi-durable-pg",
+  "version": "0.1.0",
+  "description": "PostgreSQL Storage backend for @earendil-works/pi-durable",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build": "tsup src/index.ts --format esm --dts --clean --sourcemap",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:pg": "vitest run test/postgres-real.test.ts",
+    "db:init": "tsx scripts/db-init.ts",
+    "demo": "tsx examples/harness-demo.ts",
+    "walkthrough": "tsx examples/complex-walkthrough.ts",
+    "server": "tsx examples/multi-replica-server.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0"
+  },
+  "peerDependencies": {
+    "@electric-sql/pglite": "^0.6.0",
+    "pg": "^8.16.0"
+  },
+  "peerDependenciesMeta": {
+    "@electric-sql/pglite": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.8.0",
+    "@electric-sql/pglite": "^0.6.2",
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.0",
+    "dotenv": "^17.4.2",
+    "pg": "^8.23.1",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.12",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.12"
+  }
+}
