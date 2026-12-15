@@ -45,8 +45,8 @@ export type PostgresStorageBaseOptions = Omit<PostgresStorageOptions, "harnessId
  *
  * Holds a single shared `PgDriver` (e.g. one `pg.Pool` per server replica) and opens
  * lightweight `PostgresStorage` instances scoped by `harnessId`. Closing an individual
- * session's `PostgresStorage` releases only its `durable_leases` row while keeping the
- * underlying connection pool open for other concurrent sessions.
+ * session's `PostgresStorage` expires its lease while retaining the generation row and
+ * keeping the underlying connection pool open for other concurrent sessions.
  */
 export interface PostgresStoragePool {
   /** Opens a writable `PostgresStorage` for `harnessId`, acquiring its writer lease. */

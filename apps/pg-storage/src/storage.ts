@@ -70,8 +70,14 @@ export interface PostgresStorageOptions extends PgSchemaOptions {
    */
   readonly harnessId?: string;
   /**
-   * Optional diagnostic owner label recorded in `durable_leases.owner_id` (e.g. `"pod-1"`).
-   * A unique instance UUID is always appended so two instances in the same process remain mutually exclusive.
+   * Optional owner label recorded in `durable_leases.owner_id` (e.g. `"pod-1"`).
+   * A unique instance UUID is always appended, so every `open()` yields a distinct `owner_id`.
+   *
+   * `owner_id` is part of the fencing check, not just a diagnostic label: `commit()`, lease renewal and
+   * release all require it to still match, so a stale instance is rejected even when `fencing_token`
+   * happens to match again (e.g. after the lease row was removed by an older writer or by a cleanup job).
+   * The per-open UUID suffix is therefore a correctness requirement — never replace it with a stable
+   * pod name, or a restarted replica could reuse a previous owner's identity.
    */
   readonly ownerId?: string;
   /**
@@ -148,6 +154,22 @@ function watchCalls(executor: PgExecutor, calls: { failed: boolean }): PgExecuto
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Keep the generation forever; clearing the owner also fences any in-flight heartbeat. */
+async function releaseHarnessLease(
+  executor: PgExecutor,
+  schema: PgSchema,
+  harnessId: string,
+  ownerId: string,
+  fencingToken: number,
+): Promise<void> {
+  await executor.query(
+    `UPDATE ${schema.tables.durableLeases}
+     SET owner_id = '', expires_at = CLOCK_TIMESTAMP(), updated_at = CLOCK_TIMESTAMP()
+     WHERE harness_id = $1 AND owner_id = $2 AND fencing_token = $3`,
+    [harnessId, ownerId, fencingToken],
+  );
 }
 
 async function acquireHarnessLease(
@@ -281,6 +303,8 @@ export class PostgresStorage implements Storage {
     }
 
     const lockTimeoutMs = options.lockTimeoutMs ?? 0;
+    // The UUID suffix keeps `owner_id` unique per open(); the fencing checks in commit(), renewal and
+    // release rely on it to reject stale instances even if `fencing_token` is ever reused.
     const instanceUuid = randomUUID();
     const ownerId = options.ownerId ? `${options.ownerId}:${instanceUuid}` : instanceUuid;
     let fencingToken: number | undefined;
@@ -338,11 +362,7 @@ export class PostgresStorage implements Storage {
     } catch (error) {
       if (fencingToken !== undefined) {
         try {
-          await driver.reader.query(
-            `DELETE FROM ${schema.tables.durableLeases}
-             WHERE harness_id = $1 AND fencing_token = $2`,
-            [harnessId, fencingToken],
-          );
+          await releaseHarnessLease(driver.reader, schema, harnessId, ownerId, fencingToken);
         } catch {
           // Preserve initialization error.
         }
@@ -380,14 +400,14 @@ export class PostgresStorage implements Storage {
       let candidateNextId = this.#nextId;
 
       await this.#driver.writeTransaction(async (tx) => {
-        // Step 1: Atomically lock the lease row, verify our fencing_token, and extend expiry.
+        // Step 1: Atomically lock the lease row, verify owner + generation, and extend expiry.
         const leaseRes = await tx.query<{ fencing_token: unknown }>(
           `UPDATE ${this.#schema.tables.durableLeases}
            SET expires_at = CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'),
                updated_at = CLOCK_TIMESTAMP()
-           WHERE harness_id = $1 AND fencing_token = $2
+           WHERE harness_id = $1 AND fencing_token = $2 AND owner_id = $4
            RETURNING fencing_token`,
-          [this.#harnessId, fencingToken, this.#leaseDurationMs],
+          [this.#harnessId, fencingToken, this.#leaseDurationMs, this.#ownerId],
         );
         if (leaseRes.rows.length === 0) {
           this.#markLeaseLost();
@@ -787,9 +807,9 @@ export class PostgresStorage implements Storage {
         `UPDATE ${this.#schema.tables.durableLeases}
          SET expires_at = CLOCK_TIMESTAMP() + ($3::bigint * INTERVAL '1 millisecond'),
              updated_at = CLOCK_TIMESTAMP()
-         WHERE harness_id = $1 AND fencing_token = $2
+         WHERE harness_id = $1 AND fencing_token = $2 AND owner_id = $4
          RETURNING fencing_token`,
-        [this.#harnessId, this.#fencingToken, this.#leaseDurationMs],
+        [this.#harnessId, this.#fencingToken, this.#leaseDurationMs, this.#ownerId],
       );
       if (res.rows.length === 0) {
         this.#markLeaseLost();
@@ -809,10 +829,12 @@ export class PostgresStorage implements Storage {
     }
     if (this.#fencingToken !== undefined && !this.#leaseLost) {
       try {
-        await this.#driver.reader.query(
-          `DELETE FROM ${this.#schema.tables.durableLeases}
-           WHERE harness_id = $1 AND fencing_token = $2`,
-          [this.#harnessId, this.#fencingToken],
+        await releaseHarnessLease(
+          this.#driver.reader,
+          this.#schema,
+          this.#harnessId,
+          this.#ownerId,
+          this.#fencingToken,
         );
       } catch {
         // Ignore lease cleanup error during close; TTL expiry acts as fallback.

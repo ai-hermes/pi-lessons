@@ -10,14 +10,16 @@
 - **零空闲连接占用的会话级租约锁（`durable_leases` + `fencing_token`）**：
   - 锁粒度下沉到单个 `harness_id`（即单个会话/任务空间），不再使用绑定长连接的整库 session advisory lock。
   - 基于 PostgreSQL 服务端时钟（`CLOCK_TIMESTAMP()`）计算租约过期时间，杜绝多副本时钟漂移；副本宕机后租约过期即可被其他副本自动接管并断点续跑。
-  - 每次 `commit()` 事务首条语句原子校验单调递增的 `fencing_token` 并续期，彻底拦截僵尸副本恢复后的脑裂写入（`PostgresStorageLeaseLostError`）。
+  - 每次 `commit()` 事务首条语句原子校验 `owner_id + fencing_token` 并续期，拦截僵尸副本恢复后的脑裂写入（`PostgresStorageLeaseLostError`）；心跳和释放租约也校验相同的所有权组合。
+  - 正常关闭或初始化失败时只清空 owner（`owner_id = ''`）并令租约立即过期，**保留租约行及 generation**；下次获取继续递增 token，避免关闭重开造成 ABA。不要清理已释放/过期的租约行，否则会丢失 generation 历史。
+  - 从删除租约行的旧版本升级时，应先停掉所有旧 writer 再启动新版本，避免混跑期间旧实例仍删除 generation 或只按 token 写入；无需修改表结构。
   - 等待大模型流式输出或任务休眠期间**不占用任何 PostgreSQL 连接**，天然兼容 PgBouncer / 云数据库事务级连接池。
 - **批量原子提交**：预先批量读取状态（`ANY($2::bigint[])`）+ 内存校验 + 单事务 `jsonb_to_recordset` 批量写入，写入 1,000 条记录仅需常数条（6 条）SQL。
 - **一致性快照读**：`document(id, at)` 在 `REPEATABLE READ READ ONLY` 快照事务内还原 `base` 快照与 Chord `delta` 增量；支持 `openReadOnly` 只读视图与跨连接 `LISTEN`/`NOTIFY`。
 
 ## 多副本 Web Server 快速开始
 
-在每个 Web Server 副本启动时创建一个共享的 `PostgresStoragePool`（底层共享同一个 `pg.Pool`），按请求的会话 ID（`harnessId`）打开对应的 `Harness`；单个会话 `close()` 时仅释放该会话在 `durable_leases` 中的租约行，不会关闭共享连接池：
+在每个 Web Server 副本启动时创建一个共享的 `PostgresStoragePool`（底层共享同一个 `pg.Pool`），按请求的会话 ID（`harnessId`）打开对应的 `Harness`；单个会话 `close()` 时仅释放该会话在 `durable_leases` 中的租约（保留行及 token），不会关闭共享连接池：
 
 ```ts
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
