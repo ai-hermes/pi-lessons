@@ -70,8 +70,14 @@ export interface PostgresStorageOptions extends PgSchemaOptions {
    */
   readonly harnessId?: string;
   /**
-   * Optional diagnostic owner label recorded in `durable_leases.owner_id` (e.g. `"pod-1"`).
-   * A unique instance UUID is always appended so two instances in the same process remain mutually exclusive.
+   * Optional owner label recorded in `durable_leases.owner_id` (e.g. `"pod-1"`).
+   * A unique instance UUID is always appended, so every `open()` yields a distinct `owner_id`.
+   *
+   * `owner_id` is part of the fencing check, not just a diagnostic label: `commit()`, lease renewal and
+   * release all require it to still match, so a stale instance is rejected even when `fencing_token`
+   * happens to match again (e.g. after the lease row was removed by an older writer or by a cleanup job).
+   * The per-open UUID suffix is therefore a correctness requirement — never replace it with a stable
+   * pod name, or a restarted replica could reuse a previous owner's identity.
    */
   readonly ownerId?: string;
   /**
@@ -297,6 +303,8 @@ export class PostgresStorage implements Storage {
     }
 
     const lockTimeoutMs = options.lockTimeoutMs ?? 0;
+    // The UUID suffix keeps `owner_id` unique per open(); the fencing checks in commit(), renewal and
+    // release rely on it to reject stale instances even if `fencing_token` is ever reused.
     const instanceUuid = randomUUID();
     const ownerId = options.ownerId ? `${options.ownerId}:${instanceUuid}` : instanceUuid;
     let fencingToken: number | undefined;

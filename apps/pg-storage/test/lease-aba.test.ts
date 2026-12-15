@@ -154,4 +154,35 @@ describe("lease generation survives release (ABA regressions)", () => {
       await db.close();
     }
   });
+
+  // The owner guard is the last line of defence when the generation itself is lost — e.g. a writer
+  // running an older version still deletes the lease row, or a cleanup job removes a released row.
+  it.each(["commit", "close"] as const)("fences a stale %s by owner after the generation is reset", async (operation) => {
+    const db = new PGlite();
+    const instances: PostgresStorage[] = [];
+    try {
+      const a = await openPGliteStorage(db, options);
+      instances.push(a);
+      // Drop the row the way an older writer would, so the next open restarts the generation at 1.
+      await db.query("DELETE FROM durable_leases WHERE harness_id = $1", [options.harnessId]);
+      const b = await openPGliteStorage(db, options);
+      instances.push(b);
+      expect([a.fencingToken, b.fencingToken]).toEqual([1, 1]);
+      const before = await lease(db);
+
+      if (operation === "commit") {
+        let callbacks = 0;
+        await expect(a.commit(writes, () => { callbacks++; }, ctx)).rejects.toThrow(PostgresStorageLeaseLostError);
+        expect(callbacks).toBe(0);
+      } else {
+        // A stale release must not expire or steal the lease the new owner just acquired.
+        await a.close(ctx);
+      }
+      expect(await lease(db)).toEqual(before);
+      expect(await b.commit(writes, () => {}, ctx)).toEqual({ kind: "stored", stored: 1 });
+    } finally {
+      for (const instance of instances) await instance.close(ctx);
+      await db.close();
+    }
+  });
 });
